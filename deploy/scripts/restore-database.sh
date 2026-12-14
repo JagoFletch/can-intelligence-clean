@@ -2,10 +2,11 @@
 set -euo pipefail
 umask 077
 
-DB="/var/lib/can-intelligence/can-intelligence.db"
-SERVICE="can-intelligence.service"
+DB="${CAN_INTELLIGENCE_DB:-/var/lib/can-intelligence/can-intelligence.db}"
+SERVICE="${CAN_INTELLIGENCE_SERVICE:-can-intelligence.service}"
 BACKUP_DIR="${1:-}"
 TIMESTAMP="$(date -u +%Y%m%dT%H%M%SZ)"
+BACKUP_ROOT="${CAN_INTELLIGENCE_BACKUP_ROOT:-/var/backups/can-intelligence}"
 MAX_SCHEMA_VERSION=23
 
 if [[ $EUID -ne 0 ]]; then
@@ -42,9 +43,9 @@ if ! [[ "$SCHEMA_VERSION" =~ ^[0-9]+$ ]] || (( SCHEMA_VERSION < 2 || SCHEMA_VERS
     exit 1
 fi
 
-mkdir -p "$(dirname "$DB")" /var/backups/can-intelligence
+mkdir -p "$(dirname "$DB")" "$BACKUP_ROOT"
 TEMP_DB="$DB.restore-$TIMESTAMP"
-SAFETY_DIR="/var/backups/can-intelligence/pre-restore-$TIMESTAMP"
+SAFETY_DIR="$BACKUP_ROOT/pre-restore-$TIMESTAMP"
 PREVIOUS_DB="$DB.pre-restore-$TIMESTAMP"
 if [[ -e "$TEMP_DB" || -e "$SAFETY_DIR" || -e "$PREVIOUS_DB" ]]; then
     echo "ERROR: Refusing to overwrite an existing recovery file" >&2
@@ -73,7 +74,7 @@ if [[ -f "$DB" ]]; then
     echo "Creating safety backup of the existing database..."
     mkdir -m 0750 "$SAFETY_DIR"
     sqlite3 "$DB" ".backup '$SAFETY_DIR/can-intelligence.db'"
-    cp -- "$DB" "$PREVIOUS_DB"
+    sqlite3 "$DB" ".backup '$PREVIOUS_DB'"
     chmod 0640 "$SAFETY_DIR/can-intelligence.db" "$PREVIOUS_DB"
     (
         cd "$SAFETY_DIR"
