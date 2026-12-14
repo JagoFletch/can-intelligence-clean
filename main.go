@@ -1,0 +1,1892 @@
+package main
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"log"
+	"net/http"
+	"os"
+	"os/exec"
+	"os/signal"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	_ "github.com/mattn/go-sqlite3"
+)
+
+const (
+	listenAddress = "0.0.0.0:8090"
+	defaultDB     = "/var/lib/can-intelligence/can-intelligence.db"
+)
+
+type App struct {
+	db       *sql.DB
+	capture  *CaptureManager
+	odometer *OdometerState
+}
+
+type Status struct {
+	AdapterConnected       bool   `json:"adapter_connected"`
+	AdapterName            string `json:"adapter_name"`
+	InterfaceExists        bool   `json:"interface_exists"`
+	InterfaceState         string `json:"interface_state"`
+	InterfaceDetails       string `json:"interface_details"`
+	DatabaseFrames         int64  `json:"database_frames"`
+	DatabaseCaptures       int64  `json:"database_captures"`
+	DatabaseMessages       int64  `json:"database_messages"`
+	ReceiverRunning        bool   `json:"receiver_running"`
+	ServerTime             string `json:"server_time"`
+	Mode                   string `json:"mode"`
+	CaptureInterface       string `json:"capture_interface"`
+	NetworkType            string `json:"network_type"`
+	ModeError              string `json:"mode_error,omitempty"`
+	CaptureInterfaceExists bool   `json:"capture_interface_exists"`
+	CaptureInterfaceUp     bool   `json:"capture_interface_up"`
+	CaptureInterfaceState  string  `json:"capture_interface_state"`
+	OdometerReady          bool    `json:"odometer_ready"`
+	OdometerMiles          float64 `json:"odometer_miles"`
+	OdometerStatus         string  `json:"odometer_status"`
+}
+
+func main() {
+	dbPath := os.Getenv("CAN_INTELLIGENCE_DB")
+	if dbPath == "" {
+		dbPath = defaultDB
+	}
+
+	if err := os.MkdirAll("/var/lib/can-intelligence", 0750); err != nil {
+		log.Fatalf("Cannot create database directory: %v", err)
+	}
+
+	db, err := sql.Open("sqlite3", dbPath+"?_journal_mode=WAL&_busy_timeout=5000&_foreign_keys=on")
+	if err != nil {
+		log.Fatalf("Cannot open database: %v", err)
+	}
+	defer db.Close()
+
+	db.SetMaxOpenConns(1)
+
+	if err := initialiseDatabase(db); err != nil {
+		log.Fatalf("Cannot initialise database: %v", err)
+	}
+	if err := recoverInterruptedCaptures(db); err != nil {
+		log.Fatalf("Cannot recover interrupted capture sessions: %v", err)
+	}
+	if err := recoverInterruptedActivitySessions(db); err != nil {
+		log.Fatalf("Cannot recover interrupted activity sessions: %v", err)
+	}
+
+	captureManager := NewCaptureManager(db)
+	app := &App{db: db, capture: captureManager, odometer: NewOdometerState()}
+
+	receiverContext, receiverCancel := context.WithCancel(context.Background())
+	receiverDone := make(chan struct{})
+	go func() {
+		defer close(receiverDone)
+		app.runReceiverSupervisor(receiverContext)
+	}()
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", app.handleHome)
+	mux.HandleFunc("/api/health", app.handleHealth)
+	mux.HandleFunc("/api/diagnostics/report", app.handleDiagnosticReport)
+	mux.HandleFunc("/api/status", app.handleStatus)
+	mux.HandleFunc("/api/activity-sessions", app.handleActivitySessions)
+	mux.HandleFunc("/api/activity-sessions/start", app.handleActivitySessionStart)
+	mux.HandleFunc("/api/activity-preferences", app.handleActivityPreferences)
+	mux.HandleFunc("/api/activity-sessions/grid", app.handleActivityGrid)
+	mux.HandleFunc("/api/activity-sessions/grid/message", app.handleActivityGridMessage)
+	mux.HandleFunc("/api/activity-sessions/grid/field-filter", app.handleActivityGridFieldFilter)
+	mux.HandleFunc("/api/activity-sessions/grid/filter", app.handleActivityGridFilter)
+	mux.HandleFunc("/api/activity-sessions/end", app.handleActivitySessionEnd)
+	mux.HandleFunc("/api/activity-sessions/activity", app.handleRawActivity)
+	mux.HandleFunc("/api/activity-sessions/activity/reset", app.handleResetActivityWindow)
+	mux.HandleFunc("/api/activity-sessions/background-noise", app.handleManualBackgroundNoise)
+	mux.HandleFunc("/api/activity-sessions/background-noise/bulk", app.handleBulkManualBackgroundNoise)
+	mux.HandleFunc("/api/discoveries/manual-messages", app.handleManualMessageDiscoveries)
+	mux.HandleFunc("/api/discoveries/manual-fields", app.handleManualFieldDiscoveries)
+
+	server := &http.Server{
+		Addr:              listenAddress,
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+
+	log.Printf("CAN Intelligence starting")
+	log.Printf("Database: %s", dbPath)
+	log.Printf("Web interface: http://0.0.0.0:8090")
+
+	serverErrors := make(chan error, 1)
+	go func() {
+		serverErrors <- server.ListenAndServe()
+	}()
+
+	shutdown := func(reason string) {
+		log.Printf("Shutting down CAN Intelligence: %s", reason)
+		receiverCancel()
+		select {
+		case <-receiverDone:
+		case <-time.After(6 * time.Second):
+			log.Printf("Receiver supervisor did not stop within six seconds")
+		}
+
+		shutdownContext, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+
+		if err := server.Shutdown(shutdownContext); err != nil {
+			log.Printf("HTTP server shutdown did not complete cleanly: %v", err)
+			_ = server.Close()
+		}
+
+		if captureManager.hasActiveSession() {
+			captureStatus := captureManager.getStatus()
+			if err := captureManager.stopAndWait(); err != nil {
+				log.Printf("Could not confirm capture finalisation; leaving %s untouched: %v", captureStatus.Interface, err)
+			} else if captureStatus.Interface == "can0" {
+				output, err := canCommand("link", "set", "can0", "down")
+				if err != nil {
+					log.Printf("Could not bring can0 DOWN during shutdown: %s (%v)", output, err)
+				}
+			}
+		}
+	}
+
+	signals := make(chan os.Signal, 1)
+	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(signals)
+
+	select {
+	case received := <-signals:
+		shutdown(received.String())
+	case err := <-serverErrors:
+		if err != nil && err != http.ErrServerClosed {
+			shutdown("HTTP server failure")
+			log.Fatalf("Web server failed: %v", err)
+		}
+	}
+}
+
+func initialiseDatabase(db *sql.DB) error {
+	schema := `
+	CREATE TABLE IF NOT EXISTS captures (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		started_at TEXT NOT NULL,
+		ended_at TEXT,
+		interface TEXT NOT NULL,
+		bitrate INTEGER,
+		mode TEXT NOT NULL DEFAULT 'listen-only',
+		description TEXT,
+		frame_count INTEGER NOT NULL DEFAULT 0
+	);
+
+	CREATE TABLE IF NOT EXISTS can_frames (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		capture_id INTEGER,
+		timestamp TEXT NOT NULL,
+		interface TEXT NOT NULL,
+		can_id INTEGER NOT NULL,
+		is_extended INTEGER NOT NULL DEFAULT 0,
+		is_remote INTEGER NOT NULL DEFAULT 0,
+		is_error INTEGER NOT NULL DEFAULT 0,
+		dlc INTEGER NOT NULL,
+		data BLOB NOT NULL,
+		FOREIGN KEY(capture_id) REFERENCES captures(id)
+	);
+
+	CREATE INDEX IF NOT EXISTS idx_frames_capture
+	ON can_frames(capture_id);
+
+	CREATE INDEX IF NOT EXISTS idx_frames_canid
+	ON can_frames(can_id);
+
+	CREATE INDEX IF NOT EXISTS idx_frames_timestamp
+	ON can_frames(timestamp);
+
+	CREATE TABLE IF NOT EXISTS networks (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		name TEXT NOT NULL,
+		interface TEXT,
+		bitrate INTEGER,
+		description TEXT,
+		created_at TEXT NOT NULL
+	);
+
+	CREATE TABLE IF NOT EXISTS can_messages (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		network_id INTEGER,
+		can_id INTEGER NOT NULL,
+		first_seen TEXT,
+		last_seen TEXT,
+		total_frames INTEGER NOT NULL DEFAULT 0,
+		average_frequency REAL,
+		description TEXT,
+		confidence REAL NOT NULL DEFAULT 0,
+		UNIQUE(network_id, can_id),
+		FOREIGN KEY(network_id) REFERENCES networks(id)
+	);
+
+	CREATE TABLE IF NOT EXISTS signals (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		message_id INTEGER NOT NULL,
+		name TEXT,
+		start_bit INTEGER NOT NULL,
+		bit_length INTEGER NOT NULL,
+		byte_order TEXT,
+		signed INTEGER NOT NULL DEFAULT 0,
+		scale REAL NOT NULL DEFAULT 1,
+		offset REAL NOT NULL DEFAULT 0,
+		unit TEXT,
+		minimum REAL,
+		maximum REAL,
+		confidence REAL NOT NULL DEFAULT 0,
+		FOREIGN KEY(message_id) REFERENCES can_messages(id)
+	);
+
+	CREATE TABLE IF NOT EXISTS interpretations (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		entity_type TEXT NOT NULL,
+		entity_id INTEGER NOT NULL,
+		interpretation TEXT NOT NULL,
+		category TEXT,
+		confidence REAL NOT NULL DEFAULT 0,
+		evidence TEXT,
+		created_at TEXT NOT NULL,
+		supersedes_id INTEGER,
+		FOREIGN KEY(supersedes_id) REFERENCES interpretations(id)
+	);
+
+	CREATE TABLE IF NOT EXISTS observations (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		message_id INTEGER,
+		signal_id INTEGER,
+		observed_at TEXT NOT NULL,
+		observation_type TEXT NOT NULL,
+		value TEXT,
+		context TEXT,
+		FOREIGN KEY(message_id) REFERENCES can_messages(id),
+		FOREIGN KEY(signal_id) REFERENCES signals(id)
+	);
+
+	CREATE TABLE IF NOT EXISTS schema_version (
+		version INTEGER PRIMARY KEY,
+		applied_at TEXT NOT NULL
+	);
+
+	INSERT OR IGNORE INTO schema_version(version, applied_at)
+	VALUES (1, datetime('now'));
+	`
+
+	_, err := db.Exec(schema)
+	if err != nil {
+		return err
+	}
+	if err := applyMigrations(db); err != nil {
+		return err
+	}
+	_, err = db.Exec(`
+		CREATE TABLE IF NOT EXISTS vehicle_baselines (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			training_session_id INTEGER NOT NULL UNIQUE,
+			capture_id INTEGER NOT NULL,
+			network_id INTEGER NOT NULL,
+			interface TEXT NOT NULL,
+			bitrate INTEGER NOT NULL,
+			started_at TEXT NOT NULL,
+			completed_at TEXT NOT NULL,
+			frame_count INTEGER NOT NULL CHECK(frame_count > 0),
+			distinct_can_ids INTEGER NOT NULL CHECK(distinct_can_ids > 0),
+			FOREIGN KEY(training_session_id) REFERENCES training_sessions(id),
+			FOREIGN KEY(capture_id) REFERENCES captures(id),
+			FOREIGN KEY(network_id) REFERENCES networks(id)
+		);
+		CREATE INDEX IF NOT EXISTS idx_vehicle_baselines_completed
+		ON vehicle_baselines(completed_at DESC);
+	`)
+	return err
+}
+
+func (a *App) handleHome(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path != "/" {
+		http.NotFound(w, r)
+		return
+	}
+
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	fmt.Fprint(w, pageHTML)
+}
+
+func (a *App) handleHealth(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"status": "ok",
+		"time":   time.Now().Format(time.RFC3339),
+	})
+}
+
+func (a *App) handleStatus(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+	defer cancel()
+
+	status := Status{
+		AdapterName:   "CANable V2 (gs_usb)",
+		ServerTime:    time.Now().Format(time.RFC3339),
+	}
+
+	usbOutput := commandOutput(ctx, "lsusb")
+	status.AdapterConnected = strings.Contains(usbOutput, "1d50:606f")
+
+	// Physical CANable interface: always report can0 here.
+	_, statErr := os.Stat("/sys/class/net/can0")
+	status.InterfaceExists = statErr == nil
+	if status.InterfaceExists {
+		if data, err := os.ReadFile("/sys/class/net/can0/operstate"); err == nil {
+			status.InterfaceState = strings.TrimSpace(string(data))
+		}
+		status.InterfaceDetails = commandOutput(ctx, "ip", "-details", "link", "show", "can0")
+	} else {
+		status.InterfaceState = "Not present"
+	}
+
+	// Selected capture source: vcan0 in HOME, can0 in VAN.
+	source, sourceErr := selectedCaptureSource()
+	if sourceErr != nil {
+		status.Mode = "Unavailable"
+		status.ModeError = sourceErr.Error()
+		status.CaptureInterfaceState = "Unavailable"
+	} else {
+		status.CaptureInterface = source.interfaceName
+		status.NetworkType = source.networkType
+		status.Mode = source.mode
+
+		interfacePath := "/sys/class/net/" + source.interfaceName
+		_, statErr := os.Stat(interfacePath)
+		status.CaptureInterfaceExists = statErr == nil
+		status.CaptureInterfaceUp = status.CaptureInterfaceExists && interfaceIsUp(source.interfaceName)
+
+		if status.CaptureInterfaceExists {
+			if data, err := os.ReadFile(interfacePath + "/operstate"); err == nil {
+				status.CaptureInterfaceState = strings.TrimSpace(string(data))
+			}
+		} else {
+			status.CaptureInterfaceState = "Not present"
+		}
+	}
+
+	// Capture frame_count is updated atomically with every raw-frame batch.
+	// Summing the small captures table avoids a full scan of millions of raw
+	// CAN rows every time the dashboard refreshes.
+	counts := []struct {
+		query string
+		dest  *int64
+	}{
+		{"SELECT COALESCE(SUM(frame_count), 0) FROM captures", &status.DatabaseFrames},
+		{"SELECT COUNT(*) FROM captures", &status.DatabaseCaptures},
+		{"SELECT COUNT(*) FROM can_messages", &status.DatabaseMessages},
+	}
+
+	for _, item := range counts {
+		if err := a.db.QueryRowContext(ctx, item.query).Scan(item.dest); err != nil {
+			log.Printf("Database status query failed: %v", err)
+		}
+	}
+
+	if a.capture != nil {
+		status.ReceiverRunning = a.capture.getStatus().Running
+	}
+	if a.odometer != nil {
+		status.OdometerReady, status.OdometerMiles, status.OdometerStatus = a.odometer.snapshot()
+	}
+	writeJSON(w, http.StatusOK, status)
+}
+
+func commandOutput(ctx context.Context, name string, args ...string) string {
+	cmd := exec.CommandContext(ctx, name, args...)
+	output, err := cmd.Output()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(output))
+}
+
+func writeJSON(w http.ResponseWriter, status int, value interface{}) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
+	if err := json.NewEncoder(w).Encode(value); err != nil {
+		log.Printf("JSON response error: %v", err)
+	}
+}
+
+// Kept for the next development stage, when capture configuration is added.
+func parseInteger(value string) int {
+	n, _ := strconv.Atoi(value)
+	return n
+}
+
+const pageHTML = `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#0d1115">
+<title>CAN Intelligence</title>
+<style>
+:root {
+  color-scheme:dark;
+  --bg:#0d1115;
+  --surface:#151b21;
+  --surface-raised:#1c242c;
+  --surface-inset:#10161b;
+  --line:#303a44;
+  --line-soft:rgba(154,167,178,.15);
+  --text:#e8edf1;
+  --muted:#a0acb6;
+  --accent:#70d7bd;
+  --accent-strong:#3eaa91;
+  --blue:#8bbfe8;
+  --orange:#e4b66f;
+  --red:#e47b7b;
+  --radius:12px;
+  --radius-sm:8px;
+  --space-1:4px;
+  --space-2:8px;
+  --space-3:12px;
+  --space-4:16px;
+  --space-5:24px;
+  --space-6:32px;
+  --topbar-height:64px;
+  font-synthesis:none;
+}
+* { box-sizing:border-box; }
+html { min-width:320px; background:var(--bg); scroll-behavior:smooth; }
+body {
+  margin:0; min-width:320px; min-height:100vh;
+  background:var(--bg); color:var(--text);
+  font-family:system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;
+  font-size:14px; line-height:1.5; letter-spacing:.005em;
+  -webkit-font-smoothing:antialiased;
+}
+[hidden] { display:none!important; }
+button,input,select,textarea { font:inherit; }
+button { cursor:pointer; }
+button:disabled { cursor:not-allowed; opacity:.48; }
+:focus-visible { outline:2px solid var(--accent); outline-offset:3px; }
+a { color:var(--blue); }
+.site-top {
+  position:sticky; top:0; z-index:20;
+  background:rgba(13,17,21,.96);
+  border-bottom:1px solid var(--line);
+  backdrop-filter:blur(16px); -webkit-backdrop-filter:blur(16px);
+}
+header {
+  min-height:var(--topbar-height); max-width:1280px; margin:0 auto;
+  padding:12px 24px; display:flex; align-items:center;
+  justify-content:space-between; gap:16px;
+}
+.brand { display:flex; align-items:center; gap:12px; min-width:0; }
+.logo {
+  width:38px; height:38px; flex:0 0 38px; border-radius:10px;
+  display:grid; place-items:center; background:#1d3835;
+  color:var(--accent); font-size:22px; font-weight:700;
+}
+h1 { margin:0; font-size:15px; font-weight:700; letter-spacing:-.02em; }
+.subtitle { color:var(--muted); font-size:11px; margin-top:1px; }
+.header-status {
+  color:var(--muted); font-size:11px; line-height:1.4;
+  text-align:right; white-space:nowrap; font-variant-numeric:tabular-nums;
+}
+.dot {
+  display:inline-block; width:8px; height:8px; margin-right:7px;
+  border-radius:50%; background:var(--muted); vertical-align:middle;
+}
+.dot.good { background:var(--accent); }
+.dot.warn { background:var(--orange); }
+.dot.bad { background:var(--red); }
+nav {
+  max-width:1280px; margin:0 auto; padding:0 24px;
+  display:flex; align-items:center; gap:4px;
+  border-bottom:1px solid var(--line); background:var(--bg);
+}
+nav button {
+  min-height:42px; padding:9px 15px; border:0; border-bottom:2px solid transparent;
+  border-radius:7px 7px 0 0; background:transparent; color:var(--muted);
+  font-size:12px; font-weight:650; white-space:nowrap;
+}
+nav button:hover { color:var(--text); background:rgba(255,255,255,.035); }
+nav button.active { color:var(--accent); border-bottom-color:var(--accent); background:rgba(112,215,189,.07); }
+main { width:min(100% - 48px,1160px); margin:0 auto; padding:28px 0 56px; }
+.eyebrow { color:var(--accent); font-size:10px; font-weight:750; letter-spacing:1.35px; text-transform:uppercase; }
+h2 { margin:7px 0 6px; font-size:clamp(22px,2.6vw,28px); line-height:1.2; font-weight:720; letter-spacing:-.04em; }
+h3 { margin:0; font-size:15px; font-weight:680; letter-spacing:-.015em; }
+.intro { max-width:760px; margin:0 0 22px; color:var(--muted); font-size:13px; line-height:1.6; }
+.section-title { margin:28px 0 11px; color:var(--muted); font-size:10px; font-weight:750; letter-spacing:1.15px; text-transform:uppercase; }
+.grid { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:12px; }
+.card {
+  min-width:0; padding:16px; border:1px solid var(--line);
+  border-radius:var(--radius); background:var(--surface);
+}
+.metric-label { color:var(--muted); font-size:10px; font-weight:700; letter-spacing:.8px; text-transform:uppercase; }
+.metric-value {
+  margin-top:9px; font-size:clamp(21px,2.2vw,26px); line-height:1.15;
+  font-weight:730; letter-spacing:-.04em; overflow-wrap:anywhere;
+  font-variant-numeric:tabular-nums;
+}
+.metric-note { color:var(--muted); font-size:12px; line-height:1.5; }
+.panel {
+  margin-top:12px; overflow:hidden; border:1px solid var(--line);
+  border-radius:var(--radius); background:var(--surface);
+}
+.panel-head {
+  min-height:48px; padding:12px 16px; display:flex; align-items:center;
+  justify-content:space-between; gap:12px; border-bottom:1px solid var(--line);
+}
+.panel-head strong { font-size:13px; font-weight:680; }
+.panel-body { padding:16px; }
+.status-row {
+  min-height:42px; padding:10px 0; display:flex; justify-content:space-between;
+  align-items:flex-start; gap:16px; border-bottom:1px solid var(--line-soft);
+}
+.status-row:last-child { border:0; }
+.status-row span:first-child { color:var(--muted); }
+.status-row span:last-child {
+  max-width:62%; text-align:right; overflow-wrap:anywhere;
+  font-variant-numeric:tabular-nums;
+}
+.notice {
+  margin-top:16px; padding:13px 15px; border:1px solid #66553b;
+  border-radius:var(--radius-sm); background:#29251e; color:#f0d6aa; line-height:1.55;
+}
+.placeholder {
+  padding:28px 18px; border:1px dashed var(--line); border-radius:var(--radius);
+  background:var(--surface-inset); color:var(--muted); text-align:center; line-height:1.6;
+}
+.placeholder strong { display:block; margin-bottom:5px; color:var(--text); }
+pre {
+  max-height:220px; overflow:auto; padding:13px; border-radius:var(--radius-sm);
+  background:var(--surface-inset); color:#c4d4dc;
+  white-space:pre-wrap; overflow-wrap:anywhere;
+  font:12px/1.5 ui-monospace,SFMono-Regular,Consolas,monospace;
+}
+footer { margin-top:32px; color:var(--muted); font-size:11px; text-align:center; }
+input,select,textarea {
+  width:100%; min-width:0; min-height:42px; padding:9px 11px;
+  border:1px solid var(--line); border-radius:var(--radius-sm);
+  background:var(--surface-inset); color:var(--text); accent-color:var(--accent);
+}
+textarea { min-height:76px; resize:vertical; }
+input::placeholder,textarea::placeholder { color:#87949e; opacity:1; }
+label { display:block; color:var(--muted); font-size:11px; font-weight:650; }
+label input,label select,label textarea { margin-top:6px; color:var(--text); font-weight:400; }
+button,.action-button,.signal-activity-filter-button {
+  transition:background .15s,border-color .15s,color .15s,transform .15s;
+}
+button:active,.action-button:active { transform:translateY(1px); }
+.signal-activity-toolbar {
+  margin:14px 0 10px; display:flex; align-items:center; flex-wrap:wrap; gap:8px;
+}
+.signal-activity-filter-button,.action-button {
+  min-height:42px; padding:9px 12px; border:1px solid var(--line);
+  border-radius:var(--radius-sm); background:var(--surface-raised);
+  color:var(--text); font-size:12px; font-weight:650;
+}
+.signal-activity-filter-button:hover,.action-button:hover { border-color:#52616d; background:#25303a; }
+.signal-activity-filter-button:disabled,.action-button:disabled { opacity:.45; }
+.action-button.primary {
+  border-color:#347768; background:#183a34; color:#9be5d2;
+}
+.action-button.danger {
+  border-color:#754848; background:#382525; color:#f0aaaa;
+}
+.control-grid { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:10px; margin-top:16px; }
+.control-message {
+  margin-top:14px; padding:12px; border:1px solid var(--line);
+  border-radius:var(--radius-sm); color:var(--muted); line-height:1.5; overflow-wrap:anywhere;
+}
+.control-message.success { border-color:#347768; color:var(--accent); }
+.control-message.error { border-color:#754848; color:#f0aaaa; }
+.discovery-details {
+  margin:14px 0; overflow:hidden; border:1px solid var(--line);
+  border-radius:var(--radius); background:var(--surface);
+}
+.discovery-details > summary,.discovery-group > summary {
+  min-height:48px; padding:13px 16px; display:flex; align-items:center;
+  justify-content:space-between; gap:12px; cursor:pointer; list-style:none; font-weight:680;
+}
+.discovery-details > summary::-webkit-details-marker,.discovery-group > summary::-webkit-details-marker { display:none; }
+.discovery-details > summary::after,.discovery-group > summary::after { content:"+"; color:var(--accent); font-size:19px; }
+.discovery-details[open] > summary,.discovery-group[open] > summary { border-bottom:1px solid var(--line); }
+.discovery-details[open] > summary::after,.discovery-group[open] > summary::after { content:"−"; }
+.discovery-details > .panel { margin:0; border:0; border-radius:0; }
+.discovery-group {
+  margin:12px 0; overflow:hidden; border:1px solid var(--line);
+  border-radius:var(--radius); background:var(--surface);
+}
+.discovery-group > .discovery-details { margin:0; border:0; border-bottom:1px solid var(--line-soft); border-radius:0; background:transparent; }
+.discovery-group > .discovery-details:last-child { border-bottom:0; }
+.discovery-group > .discovery-details > summary { padding-left:25px; font-size:12px; }
+.discovery-group > .discovery-details > .panel { margin:0 12px 12px; border-radius:var(--radius-sm); }
+.function-grid { margin:12px 0 22px; }
+.function-card { display:flex; flex-direction:column; gap:8px; min-height:145px; }
+.function-card h3 { margin:0; font-size:15px; }
+.function-card .function-count { font-size:24px; font-weight:750; font-variant-numeric:tabular-nums; }
+.function-card .function-note { color:var(--muted); font-size:12px; line-height:1.45; }
+.function-card .function-status {
+  align-self:flex-start; padding:4px 9px; border:1px solid #66553b;
+  border-radius:20px; background:#29251e; color:#f0d6aa; font-size:11px;
+}
+table { border-collapse:separate!important; border-spacing:0; }
+th { color:var(--muted); font-size:10px; letter-spacing:.06em; text-transform:uppercase; }
+td,th { border-bottom-color:var(--line-soft)!important; }
+.signal-activity-list { min-width:0; }
+.activity-workspace { display:grid; grid-template-columns:minmax(260px,.78fr) minmax(0,1.5fr); gap:14px; align-items:start; }
+.message-browser,.message-inspector {
+  min-width:0; overflow:hidden; border:1px solid var(--line);
+  border-radius:var(--radius); background:var(--surface);
+}
+.message-browser-head,.message-inspector-head {
+  padding:13px 14px; border-bottom:1px solid var(--line);
+}
+.message-browser-head { display:flex; justify-content:space-between; align-items:center; gap:8px; }
+.message-browser-list { max-height:68vh; overflow:auto; padding:6px; }
+.message-list-item {
+  width:100%; min-height:64px; margin:2px 0; padding:10px 11px;
+  display:flex; flex-direction:column; justify-content:center; gap:4px;
+  border:1px solid transparent; border-radius:var(--radius-sm);
+  background:transparent; color:var(--text); text-align:left;
+}
+.message-list-item:hover { background:var(--surface-raised); }
+.message-list-item.is-live-active { animation:message-live-pulse .85s ease-out; }
+@keyframes message-live-pulse {
+  0% { background:#28594f; border-color:var(--accent); }
+  100% { background:transparent; border-color:transparent; }
+}
+.message-list-item[aria-pressed="true"] {
+  border-color:#356e62; background:#1a302d;
+}
+.message-list-top,.message-list-meta {
+  display:flex; justify-content:space-between; align-items:center; gap:8px;
+}
+.message-list-id,.can-id,.mono {
+  font-family:ui-monospace,SFMono-Regular,Consolas,monospace;
+  font-variant-numeric:tabular-nums;
+}
+.message-list-id { font-size:13px; font-weight:750; letter-spacing:.01em; }
+.message-list-meta { color:var(--muted); font-size:11px; }
+.message-inspector-head { display:flex; align-items:flex-start; justify-content:space-between; gap:12px; }
+.message-inspector-title { min-width:0; }
+.message-inspector-title .can-id { color:var(--accent); font-size:20px; font-weight:750; }
+.message-inspector-title .metric-note { margin-top:3px; }
+.message-inspector-body { padding:14px; }
+.inspector-actions { display:flex; align-items:center; flex-wrap:wrap; gap:8px; }
+.inspector-back { display:none; }
+.message-editor {
+  margin:0 0 14px; padding:13px; border:1px solid var(--line-soft);
+  border-radius:var(--radius-sm); background:var(--surface-inset);
+}
+.message-editor-fields { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:9px; margin-top:10px; }
+.message-editor-fields label:last-child { grid-column:1/-1; }
+.byte-card {
+  margin-top:10px; padding:12px; border:1px solid var(--line-soft);
+  border-radius:var(--radius-sm); background:#171f26;
+}
+.byte-head { display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap; }
+.byte-stats { color:var(--muted); font-size:11px; font-variant-numeric:tabular-nums; }
+.bit-grid { display:grid; grid-template-columns:repeat(8,minmax(0,1fr)); gap:6px; margin-top:10px; }
+.bit-cell {
+  min-width:0; min-height:86px; padding:8px 6px;
+  border:1px solid var(--line); border-radius:7px; background:var(--surface);
+}
+.bit-cell.is-active { border-color:#477f72; background:#1b302c; }
+.bit-cell.is-quiet { background:var(--surface-inset); }
+.bit-cell strong { display:block; font-size:11px; }
+.bit-cell .bit-stats { margin-top:4px; color:var(--muted); font-size:10px; line-height:1.35; overflow-wrap:anywhere; }
+.bit-cell .signal-activity-filter-button { width:100%; min-height:36px; margin-top:7px; padding:6px 4px; font-size:10px; }
+.message-inspector-popover {
+  position:fixed; inset:0; z-index:60; display:grid; place-items:center;
+  margin:0!important; padding:14px; border:0!important; border-radius:0!important;
+  background:rgba(4,8,12,.78); backdrop-filter:blur(5px);
+}
+.message-inspector-popover > .panel-body {
+  width:min(900px,100%); max-height:88vh; overflow-y:auto; padding:14px;
+  border:1px solid #3b5365; border-radius:var(--radius); background:var(--surface);
+  box-shadow:0 20px 70px rgba(0,0,0,.55);
+}
+.message-inspector-popover > .panel-body > .message-popover-close { float:right; min-height:36px; }
+.message-inspector-popover .message-inspector {
+  width:min(900px,100%); max-height:88vh; overflow-y:auto;
+  border-color:#3b5365; box-shadow:0 20px 70px rgba(0,0,0,.55);
+}
+.message-inspector-popover .message-inspector-body { max-height:calc(88vh - 70px); overflow-y:auto; }
+.message-inspector-popover .inspector-close { min-height:38px; flex:0 0 auto; }
+.message-inspector-popover .bit-grid { grid-template-columns:repeat(8,minmax(0,1fr)); gap:4px; }
+.message-inspector-popover .bit-cell {
+  position:relative; min-height:56px; padding:5px 3px; display:flex; flex-direction:column;
+  align-items:center; justify-content:center; gap:2px; text-align:center;
+}
+.message-inspector-popover .bit-actions { position:absolute; top:2px; right:2px; z-index:2; }
+.message-inspector-popover .bit-actions summary {
+  width:16px; height:16px; display:grid; place-items:center; border:1px solid var(--line);
+  border-radius:5px; background:var(--surface-raised); color:var(--muted); font-size:12px; line-height:1;
+  list-style:none; cursor:pointer;
+}
+.message-inspector-popover .bit-actions summary::-webkit-details-marker { display:none; }
+.message-inspector-popover .bit-actions-content {
+  position:absolute; top:18px; right:0; width:158px; padding:6px; display:grid; gap:5px;
+  border:1px solid var(--line); border-radius:7px; background:var(--surface-raised);
+  box-shadow:0 8px 24px rgba(0,0,0,.5);
+}
+.message-inspector-popover .bit-actions-content .signal-activity-filter-button {
+  width:100%; min-height:32px; margin:0; padding:4px; font-size:10px;
+}
+.message-inspector-popover .bit-cell strong { font-size:9px; line-height:1.1; }
+.message-inspector-popover .bit-cell .bit-value { font:700 17px/1.1 ui-monospace,SFMono-Regular,Consolas,monospace; color:var(--blue); }
+.message-inspector-popover .bit-cell .bit-stats { margin-top:1px; font-size:8px; line-height:1.1; }
+.message-inspector-popover .bit-cell.is-bit-flashing { animation:bit-blue-flash .72s ease-out; }
+@keyframes bit-blue-flash {
+  0% { background:#164d80; border-color:#69baff; box-shadow:0 0 0 2px rgba(75,169,255,.45),0 0 15px rgba(75,169,255,.55); }
+  100% { background:var(--surface-inset); border-color:var(--line); box-shadow:none; }
+}
+.activity-tools { display:flex; align-items:end; gap:12px; margin:12px 0; }
+.activity-tools label { width:min(100%,360px); }
+.activity-tools .metric-note { margin-bottom:10px; }
+.discovery-section { margin:12px 0 20px; }
+.discovery-section-title {
+  margin:0 0 6px; padding-bottom:8px; border-bottom:1px solid var(--line);
+  color:var(--muted); font-size:10px; font-weight:750; letter-spacing:1px; text-transform:uppercase;
+}
+.discovery-row {
+  min-width:0; padding:13px 0; display:flex; align-items:flex-start;
+  justify-content:space-between; gap:14px; border-bottom:1px solid var(--line-soft);
+}
+.discovery-row:last-child { border-bottom:0; }
+.discovery-row-detail { min-width:0; }
+.discovery-row-detail strong { display:block; overflow-wrap:anywhere; }
+.discovery-row-meta { margin-top:3px; color:var(--muted); font-size:11px; line-height:1.5; overflow-wrap:anywhere; }
+.discovery-row-description { margin-top:5px; color:var(--muted); font-size:12px; }
+#manual-session-summary { margin:10px 0; font-variant-numeric:tabular-nums; }
+#manual-session-status { flex:1 1 100%; }
+#manual-noise-list > div { gap:10px; padding:9px 0!important; border-bottom:1px solid var(--line-soft)!important; }
+.activity-mode-switch { display:flex; align-items:center; gap:6px; }
+.activity-mode-button {
+  width:42px; height:42px; padding:0; display:grid; place-items:center;
+  border:1px solid var(--line); border-radius:9px;
+  background:var(--surface-raised); color:var(--muted); cursor:pointer;
+}
+.activity-mode-button svg { width:19px; height:19px; display:block; }
+.activity-mode-button.active {
+  background:var(--accent-soft); border-color:var(--accent);
+  color:var(--accent);
+}
+.activity-mode-button:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
+.activity-mode-button:disabled { opacity:.45; cursor:not-allowed; }
+.activity-mode-button.session-start { color:#36b37e; border-color:#27845c; }
+.activity-mode-button.session-start:hover { color:#65d6a2; border-color:#36b37e; }
+.activity-mode-button.session-end { color:#e06b6b; border-color:#a94343; }
+.activity-mode-button.session-end:hover { color:#ff8585; border-color:#e06b6b; }
+.activity-mode-button.session-refresh { color:var(--muted); }
+.activity-mode-button.session-action:disabled { opacity:.4; }
+.activity-grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(76px,1fr)); gap:8px; margin-top:12px; }
+.activity-grid.compact { grid-template-columns:repeat(auto-fill,minmax(31px,1fr)); gap:5px; }
+.grid-squircle { min-width:0; aspect-ratio:1.12; display:flex; align-items:center; justify-content:center; border:1px solid var(--line); border-radius:12px; background:var(--surface-raised); color:var(--text); font-size:12px; font-weight:750; font-variant-numeric:tabular-nums; overflow:hidden; }
+.activity-grid.compact .grid-squircle { aspect-ratio:1; border-radius:8px; }
+.grid-squircle.is-live { background:#f28c28; border-color:#ffad55; color:#151515; box-shadow:0 0 0 2px rgba(242,140,40,.2); }
+.grid-squircle.has-reactivated { background:#f5d76e; border-color:#b88a16; color:#29220d; box-shadow:0 0 0 2px rgba(245,215,110,.28); }
+.field-hidden,.field-reactivated { display:inline-block; margin:6px 8px 4px 0; padding:3px 7px; border-radius:6px; font-size:12px; }
+.field-hidden { background:var(--surface-raised); color:var(--muted); border:1px solid var(--line); }
+.field-collapsed { opacity:.72; border-style:dashed; }
+.field-reactivated { background:#f5d76e; color:#29220d; border:1px solid #b88a16; font-weight:700; }
+.grid-squircle:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
+@media(max-width:900px) {
+  main { width:min(100% - 36px,1160px); }
+  .grid { grid-template-columns:repeat(2,minmax(0,1fr)); }
+  .activity-workspace { grid-template-columns:minmax(230px,.8fr) minmax(0,1.2fr); }
+  .bit-grid { grid-template-columns:repeat(4,minmax(0,1fr)); }
+}
+@media(max-width:680px) {
+  :root { --topbar-height:58px; }
+  .site-top { position:sticky; top:0; backdrop-filter:none; -webkit-backdrop-filter:none; }
+  header { min-height:58px; padding:9px 14px; }
+  .logo { width:34px; height:34px; flex-basis:34px; border-radius:9px; }
+  h1 { font-size:14px; }
+  .subtitle { font-size:10px; }
+  .header-status { font-size:10px; }
+  nav {
+    position:fixed; z-index:30; left:0; right:0; bottom:0;
+    max-width:none; min-height:60px; padding:5px 8px calc(5px + env(safe-area-inset-bottom));
+    display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:4px;
+    border-top:1px solid var(--line); background:rgba(17,23,29,.97);
+    backdrop-filter:blur(18px); -webkit-backdrop-filter:blur(18px);
+  }
+  nav button {
+    min-width:0; min-height:48px; padding:7px 4px;
+    display:flex; align-items:center; justify-content:center;
+    border:1px solid transparent; border-radius:8px; font-size:11px;
+    white-space:normal; text-align:center;
+  }
+  nav button.active { border-color:#315e56; background:#1a302d; }
+  main { width:calc(100% - 28px); padding:20px 0 calc(92px + env(safe-area-inset-bottom)); }
+  h2 { font-size:23px; }
+  .intro { margin-bottom:18px; font-size:13px; }
+  .grid { gap:9px; }
+  .card { padding:13px; border-radius:10px; }
+  .metric-value { margin-top:7px; font-size:21px; }
+  .panel { border-radius:10px; }
+  .panel-head { padding:12px 13px; }
+  .panel-body { padding:13px; }
+  .status-row { gap:12px; font-size:12px; }
+  .status-row span:last-child { max-width:58%; }
+  .signal-activity-toolbar { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:8px; }
+  .signal-activity-toolbar > * { min-width:0; width:100%; }
+  .signal-activity-toolbar select { grid-column:1/-1; }
+  .signal-activity-toolbar #manual-session-status { grid-column:1/-1; }
+  #signal-activity .session-panel > .panel-body > .signal-activity-toolbar {
+    display:flex; flex-wrap:wrap; align-items:center; gap:8px;
+  }
+  #signal-activity .session-panel > .panel-body > .signal-activity-toolbar > * { min-width:0; width:auto; }
+  #signal-activity .session-panel > .panel-body > .signal-activity-toolbar .activity-mode-button {
+    width:42px; height:42px; min-width:42px; flex:0 0 42px; padding:0;
+  }
+  #signal-activity .session-panel > .panel-body > .signal-activity-toolbar #manual-session-status { flex:1 0 100%; }
+  .signal-activity-filter-button,.action-button { min-height:46px; padding:10px; }
+  .activity-tools { display:block; }
+  .activity-tools label { width:100%; }
+  .activity-workspace { display:block; }
+  .activity-workspace[data-mobile-state="list"] .message-inspector { display:none; }
+  .activity-workspace[data-mobile-state="detail"] .message-browser { display:none; }
+  .message-browser,.message-inspector { border-radius:10px; }
+  .message-browser-list { max-height:none; padding:5px; }
+  .message-list-item { min-height:70px; padding:11px; }
+  .message-inspector-head { padding:12px; }
+  .message-inspector-body { padding:11px; }
+  .inspector-back { display:inline-flex; min-height:44px; align-items:center; }
+  .message-editor-fields { grid-template-columns:1fr; }
+  .message-editor-fields label:last-child { grid-column:auto; }
+  .byte-card { padding:10px; }
+  .bit-grid { grid-template-columns:repeat(4,minmax(0,1fr)); gap:7px; }
+  .bit-cell { min-height:100px; padding:9px 7px; }
+  .bit-cell .signal-activity-filter-button { min-height:40px; font-size:11px; }
+  .discovery-row { gap:9px; }
+  .discovery-row .signal-activity-filter-button { flex:0 0 auto; }
+  .notice { font-size:12px; }
+}
+@media(max-width:380px) {
+  header { padding-inline:11px; }
+  .brand { gap:8px; }
+  .header-status { font-size:10px; }
+  main { width:calc(100% - 22px); }
+  .grid { gap:7px; }
+  .card { padding:11px; }
+  .metric-label { font-size:10px; letter-spacing:.45px; }
+  .metric-value { font-size:19px; }
+  .bit-grid { gap:5px; }
+  .bit-cell { padding:7px 5px; }
+}
+@media(orientation:landscape) and (max-height:520px) and (max-width:900px) {
+  header { min-height:48px; }
+  nav { min-height:52px; }
+  nav button { min-height:42px; }
+  main { padding-top:14px; }
+  .message-browser-list { max-height:calc(100vh - 190px); overflow:auto; }
+  .activity-workspace[data-mobile-state="detail"] .message-inspector { max-height:calc(100vh - 175px); overflow:auto; }
+}
+@media(prefers-reduced-motion:reduce) {
+  *,*::before,*::after { scroll-behavior:auto!important; transition:none!important; animation:none!important; }
+}
+</style>
+</head>
+<body>
+<div class="site-top">
+<header>
+  <div class="brand">
+    <div class="logo">⌁</div>
+    <div><h1>CAN Intelligence</h1><div class="subtitle">Transit CAN discovery system</div></div>
+  </div>
+  <div class="header-status" id="system-header-status" role="status" aria-live="polite"><span class="dot" id="system-status-dot"></span>LOCAL SYSTEM<br><span id="odometer">ODO · Waiting for VAN</span><br><span id="clock">Connecting…</span></div>
+</header>
+</div>
+<nav aria-label="Primary navigation">
+  <button class="active" data-view="dashboard" aria-current="page">Overview</button>
+  <button data-view="signal-activity" aria-current="false">Signal Activity</button>
+  <button data-view="discoveries" aria-current="false">Discoveries</button>
+</nav>
+<main>
+  <section id="dashboard">
+    <div class="eyebrow">SYSTEM OVERVIEW</div>
+    <h2>Vehicle data capture</h2>
+    <p class="intro">A live view of the passive CAN receiver, stored vehicle data and discoveries you have personally confirmed.</p>
+    <div class="grid">
+      <div class="card"><div class="metric-label">USB adapter</div><div class="metric-value" id="adapter">Checking</div><div class="metric-note" id="adapter-note">CANable V2</div></div>
+      <div class="card"><div class="metric-label">CAN interface</div><div class="metric-value" id="interface">Checking</div><div class="metric-note" id="interface-note">can0</div></div>
+      <div class="card"><div class="metric-label">Recorded frames</div><div class="metric-value" id="frames">—</div><div class="metric-note">Permanent database</div></div>
+      <div class="card"><div class="metric-label">Manual discoveries</div><div class="metric-value" id="manual-overview-discoveries">0</div><div class="metric-note">Named and categorised by you</div></div>
+    </div>
+    <div class="section-title">Recording status</div>
+    <div class="panel">
+      <div class="panel-head"><strong>System status</strong><span id="refresh-state" class="metric-note">Refreshing automatically</span></div>
+      <div class="panel-body">
+        <div class="status-row"><span>USB adapter</span><span id="usb-detail">—</span></div>
+        <div class="status-row"><span>Linux interface</span><span id="can-detail">—</span></div>
+        <div class="status-row"><span>Selected mode</span><span id="selected-mode">Checking</span></div>
+        <div class="status-row"><span>Capture source</span><span id="selected-capture-source">Checking</span></div>
+        <div class="status-row"><span>Continuous receiver</span><span id="receiver-status">Checking</span></div>
+        <div class="status-row"><span>Database captures</span><span id="captures">—</span></div>
+        <div class="status-row"><span>Known CAN IDs</span><span id="messages">—</span></div>
+      </div>
+    </div>
+    <div class="notice">Passive monitoring only at this stage. No CAN frames are being transmitted and no vehicle settings are being changed.</div>
+  </section>
+
+  <section id="discoveries" hidden>
+    <div class="eyebrow">USER-REGISTERED FINDINGS</div>
+    <h2>Discoveries</h2>
+    <p class="intro">Messages and fields you have personally identified and named from Signal Activity. Nothing is automatically interpreted or categorised.</p>
+    <div class="panel discoveries-panel" style="margin:14px 0">
+      <div class="panel-head"><strong>Registered findings</strong><span class="metric-note" id="manual-discovery-count">Loading…</span></div>
+      <div class="panel-body">
+        <label>Find a discovery<input id="manual-discovery-search" type="search" placeholder="Search names, CAN IDs or categories" autocomplete="off"></label>
+        <div id="manual-discovery-list" aria-live="polite"><div class="metric-note">Loading manually registered discoveries…</div></div>
+      </div>
+    </div>
+  </section>
+
+  <section id="signal-activity" hidden>
+    <div class="panel session-panel" style="margin-bottom:14px">
+      <div class="panel-body">
+        <div class="eyebrow">MANUAL INVESTIGATION</div>
+        <h2 style="margin:4px 0 10px">Raw CAN activity</h2>
+        <p class="metric-note">Sessions mark a section of the continuous capture. They do not start or stop the receiver. Choose one analysis mode before starting; each session uses only that workflow.</p>
+        <div class="signal-activity-toolbar" aria-label="Activity session controls">
+          <div class="activity-mode-switch" role="group" aria-label="Activity view">
+            <button id="manual-analysis-mode-control" class="activity-mode-button" type="button" aria-label="List view" title="List view" aria-pressed="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M9 6h12M9 12h12M9 18h12"/><path d="M3 6h.01M3 12h.01M3 18h.01"/></svg>
+            </button>
+            <button id="manual-analysis-mode-grid" class="activity-mode-button" type="button" aria-label="Grid view" title="Grid view" aria-pressed="false">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>
+            </button>
+            <button id="manual-grid-label-toggle" class="activity-mode-button" type="button" aria-label="Compact grid" title="Compact grid" aria-pressed="false">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="5" height="5" rx="1"/><rect x="10" y="3" width="5" height="5" rx="1"/><rect x="17" y="3" width="4" height="5" rx="1"/><rect x="3" y="10" width="5" height="5" rx="1"/><rect x="10" y="10" width="5" height="5" rx="1"/><rect x="17" y="10" width="4" height="5" rx="1"/><rect x="3" y="17" width="5" height="4" rx="1"/><rect x="10" y="17" width="5" height="4" rx="1"/><rect x="17" y="17" width="4" height="4" rx="1"/></svg>
+            </button>
+          </div>
+          <button id="manual-session-start" class="activity-mode-button session-action session-start" type="button" aria-label="Start session" title="Start session">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 4.5v15l12-7.5z" fill="none"/></svg>
+          </button>
+          <button id="manual-session-end" class="activity-mode-button session-action session-end" type="button" aria-label="End session" title="End session" disabled>
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="5" width="14" height="14" rx="2"/></svg>
+          </button>
+          <button id="manual-session-refresh" class="activity-mode-button session-action session-refresh" type="button" aria-label="Refresh activity" title="Refresh activity">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 7v5h-5"/><path d="M4.9 9a8 8 0 0 1 13.3-3L20 12M4 17v-5h5"/><path d="M19.1 15a8 8 0 0 1-13.3 3L4 12"/></svg>
+          </button>
+          <span id="manual-session-status" class="metric-note">Loading sessions…</span>
+        </div>
+        <div id="manual-session-summary" class="metric-note" style="margin:10px 0" aria-live="polite">Choose or start a session to inspect raw CAN activity.</div>
+        <div id="manual-activity-tools" class="activity-tools"><label>Find a CAN message<input id="manual-message-search" type="search" placeholder="Search CAN ID" autocomplete="off"></label><span class="metric-note">Select a message to inspect its bytes and bits.</span></div>
+        <div id="manual-activity-list" class="signal-activity-list" aria-live="polite"></div>
+        <div id="manual-grid-workspace" hidden>
+          <div class="signal-activity-toolbar">
+            <button id="manual-grid-hide-regular" class="signal-activity-filter-button" type="button">Hide Repeating</button>
+            <button id="manual-grid-clear" class="signal-activity-filter-button" type="button">Hide baseline</button>
+            <button id="manual-grid-restore" class="signal-activity-filter-button" type="button">Unhide IDs</button>
+          </div>
+          <div id="manual-grid-status" class="metric-note" aria-live="polite">Waiting for live CAN messages…</div>
+          <div id="manual-grid" class="activity-grid" aria-label="Live CAN message activity"></div>
+          <div id="manual-grid-detail" class="panel" hidden style="margin-top:12px"><div class="panel-body" id="manual-grid-detail-body"></div></div>
+        </div>
+        <div style="display:flex;justify-content:flex-end;margin-top:12px">
+          <button id="manual-noise-reset" class="signal-activity-filter-button" type="button">Reset all exclusions</button>
+        </div>
+        <details id="manual-noise-details" style="margin-top:8px">
+          <summary>Registered background-noise exclusions</summary>
+          <div id="manual-noise-list" class="metric-note" style="margin-top:10px" aria-live="polite">Loading exclusions…</div>
+        </details>
+      </div>
+    </div>
+  </section>
+
+  
+  <footer>CAN Intelligence · Local vehicle research system · <span id="updated">Waiting for first update</span></footer>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+
+// Explicit state for the manual Signal Activity workflow.
+let manualSelectedSessionID = 0;
+let manualSelectedSessionStartFrameID = 1;
+let manualActivityBusy = false;
+let manualActivityPayload = null;
+let manualNoiseRecords = [];
+let manualDiscoveries = [];
+let manualFieldDiscoveries = [];
+let manualSessionStatus = '';
+let manualActiveSessionID = 0;
+let manualSelectedSessionStatus = '';
+let manualActivityRequestID = 0;
+let manualSelectedMessageKey = '';
+let manualMessageFilter = '';
+let manualDiscoveryFilter = '';
+let manualMessageLastSeen = new Map();
+let manualBitLastStates = new Map();
+let manualAnalysisMode = "control";
+let manualCurrentSessionMode = "control";
+let manualGridCursor = 0;
+let manualGridMessages = new Map();
+let manualGridSelectedMessageKey = "";
+let manualGridBusy = false;
+let manualGridFilterBusy = false;
+let manualGridCompact = false;
+let manualGridTimer = null;
+
+// Keep the three primary sections navigable. The controls are rendered in the
+// page, but must be wired explicitly because this application has no framework.
+document.querySelectorAll('nav [data-view]').forEach(button => {
+  button.addEventListener('click', () => {
+    const view = button.dataset.view;
+    const target = $(view);
+    if (!target) return;
+
+    document.querySelectorAll('main > section').forEach(section => {
+      section.hidden = section !== target;
+    });
+
+    document.querySelectorAll('nav [data-view]').forEach(item => {
+      item.classList.toggle('active', item === button);
+      item.setAttribute('aria-current', item === button ? 'page' : 'false');
+    });
+  });
+});
+$('manual-message-search').addEventListener('input',event=>{manualMessageFilter=event.target.value.trim().toLowerCase();renderManualActivity();});
+$('manual-discovery-search').addEventListener('input',event=>{manualDiscoveryFilter=event.target.value.trim().toLowerCase();renderManualDiscoveries();});
+
+async function loadActivityPreferences() {
+  const preference=await manualJSON("/api/activity-preferences");
+  manualAnalysisMode=preference.default_mode==="grid"?"grid":"control";
+  try { manualGridCompact=localStorage.getItem("can-grid-compact")==="1"; } catch(error) {}
+  renderActivityMode();
+}
+function renderActivityMode() {
+  const grid=(manualSelectedSessionID>0?manualCurrentSessionMode:manualAnalysisMode)==="grid";
+  $("manual-analysis-mode-control").classList.toggle("active",!grid);
+  $("manual-analysis-mode-control").setAttribute("aria-pressed",String(!grid));
+  $("manual-analysis-mode-grid").classList.toggle("active",grid);
+  $("manual-analysis-mode-grid").setAttribute("aria-pressed",String(grid));
+  $("manual-analysis-mode-control").disabled=manualActiveSessionID>0;
+  $("manual-analysis-mode-grid").disabled=manualActiveSessionID>0;
+  $("manual-grid-workspace").hidden=!grid;
+  $("manual-activity-list").hidden=grid;
+  $("manual-activity-tools").hidden=grid;
+  $("manual-noise-reset").hidden=grid;
+  $("manual-noise-details").hidden=grid;
+  $("manual-grid").classList.toggle("compact",manualGridCompact);
+  $("manual-grid-label-toggle").setAttribute("aria-label",manualGridCompact?"Show CAN IDs":"Compact grid");
+  $("manual-grid-label-toggle").title=manualGridCompact?"Show CAN IDs":"Compact grid";
+  $("manual-grid-label-toggle").setAttribute("aria-pressed",String(manualGridCompact));
+  $("manual-grid-label-toggle").classList.toggle("active",manualGridCompact);
+}
+function renderManualGrid(liveKeys=new Set()) {
+  const root=$("manual-grid");if(!root)return;root.replaceChildren();
+  root.classList.toggle("compact",manualGridCompact);
+  const items=Array.from(manualGridMessages.values()).sort((a,b)=>String(a.first_seen).localeCompare(String(b.first_seen))||Number(a.can_id)-Number(b.can_id)||Number(a.extended)-Number(b.extended));
+  for(const item of items) {
+    const button=document.createElement("button");button.type="button";button.className="grid-squircle";
+    button.textContent=manualGridCompact?"":item.can_id_hex;
+    button.title=item.can_id_hex+" · "+item.frames+" frames · last seen "+item.last_seen;
+    button.setAttribute("aria-label",item.can_id_hex+" CAN message");
+    if(liveKeys.has(item.can_id+":"+(item.extended?1:0)))button.classList.add("is-live");
+    if(Number(item.reactivated_fields||0)>0) { button.classList.add("has-reactivated");button.title+=" · "+item.reactivated_fields+" field(s) automatically reinstated"; }
+    button.addEventListener("click",()=>showManualGridMessage(item));root.appendChild(button);
+  }
+  setText("manual-grid-status",items.length+" CAN IDs · cursor "+manualGridCursor+" · polling live activity");
+}
+async function pollManualGrid(allowDuringFilter=false) {
+  if(manualGridBusy||(manualGridFilterBusy&&!allowDuringFilter)||!manualSelectedSessionID||manualCurrentSessionMode!=="grid")return;
+  manualGridBusy=true;
+  try {
+    const requestStarted=performance.now();
+    const data=await manualJSON("/api/activity-sessions/grid?session_id="+manualSelectedSessionID+"&after_frame_id="+manualGridCursor);
+    const roundTripMS=performance.now()-requestStarted;
+    if(manualSelectedSessionID!==Number(data.session_id))return;
+    manualGridCursor=Math.max(manualGridCursor,Number(data.next_frame_id)||0);
+    const live=new Set();
+    const previousMessages=manualGridMessages;
+    let refreshSelectedGridDetail=false;
+    manualGridMessages=new Map();
+    for(const item of data.messages||[]) {
+      const key=Number(item.can_id)+":"+(item.extended?1:0);
+      const previous=previousMessages.get(key);
+      if(!previous||Number(item.last_frame_id)>Number(previous.last_frame_id)){
+        live.add(key);
+        if(previous&&manualGridSelectedMessageKey===key)refreshSelectedGridDetail=true;
+      }
+      if(Number(item.reactivated_fields||0)>Number(previous?.reactivated_fields||0)) {
+        live.add(key);
+        if(manualGridSelectedMessageKey===key)refreshSelectedGridDetail=true;
+      }
+      manualGridMessages.set(key,item);
+    }
+    renderManualGrid(live);
+    if(refreshSelectedGridDetail) {
+      const selected=manualGridMessages.get(manualGridSelectedMessageKey);
+      if(selected&&!$("manual-grid-detail").hidden)showManualGridMessage(selected);
+    }
+    const age=Number(data.latest_frame_age_ms);setText("manual-grid-status",manualGridMessages.size+" CAN IDs · "+Number(data.processed_frames||0)+" new frames · "+Math.round(roundTripMS)+" ms round trip · "+Number(data.api_processing_ms||0)+" ms API · latest frame age "+(age>=0?age+" ms":"not available"));
+  } catch(error) { setText("manual-grid-status","Live grid update failed: "+error.message); }
+  finally { manualGridBusy=false; }
+}
+function startManualGrid(session) {
+  if(manualGridTimer)clearInterval(manualGridTimer);
+  manualGridMessages=new Map();manualGridCursor=Math.max(0,Number(session.start_frame_id||session.startFrameID||1)-1);
+  manualGridSelectedMessageKey="";
+  $("manual-grid-detail").hidden=true;$("manual-grid-detail").classList.remove("message-inspector-popover");renderManualGrid();pollManualGrid();
+  if(session.status==="active")manualGridTimer=setInterval(pollManualGrid,250);
+}
+async function saveGridDiscovery(item,startBit,bitLength,button) {
+  if(!["completed","interrupted"].includes(manualSelectedSessionStatus))return;
+  const container=button.parentElement||button;
+  addFieldDiscoveryEditor(container,item,startBit,bitLength);
+  button.remove();
+}
+async function saveGridMessageDiscovery(item,button) {
+  const name=window.prompt("Name this CAN message");if(!name||!name.trim())return;
+  const category=window.prompt("Category for this discovery","Vehicle control");if(!category||!category.trim())return;
+  button.disabled=true;
+  try { await manualJSON("/api/discoveries/manual-messages",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({session_id:manualSelectedSessionID,network_id:item.network_id,can_id:item.can_id,extended:item.extended,name:name.trim(),category:category.trim(),description:""})});await refreshManualDiscoveries();button.textContent="Saved to Discoveries"; }
+  catch(error) { button.disabled=false;setText("manual-grid-status","Could not save message discovery: "+error.message); }
+}
+async function applyManualGridFieldFilter(item,startBit,bitLength,action,button) {
+  if(!manualSelectedSessionID||(manualSelectedSessionStatus!=="active"&&action==="hide"))return;
+  button.disabled=true;
+  try {
+    await manualJSON("/api/activity-sessions/grid/field-filter",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({session_id:manualSelectedSessionID,can_id:item.can_id,extended:item.extended,start_bit:startBit,bit_length:bitLength,action})});
+    await showManualGridMessage(item);
+  } catch(error) {
+    button.disabled=false;
+    setText("manual-grid-status","Could not "+action+" field: "+error.message);
+  }
+}
+async function showManualGridMessage(item) {
+  manualGridSelectedMessageKey=Number(item.can_id)+":"+(item.extended?1:0);
+  const panel=$("manual-grid-detail");const body=$("manual-grid-detail-body");
+  panel.hidden=false;panel.classList.add("message-inspector-popover");
+  panel.setAttribute("role","presentation");
+  if(!panel.dataset.popoverBound){
+    panel.dataset.popoverBound="1";
+    panel.addEventListener("click",event=>{if(event.target===panel){panel.hidden=true;panel.classList.remove("message-inspector-popover");manualGridSelectedMessageKey="";}});
+  }
+  body.textContent="Loading byte and bit activity for "+item.can_id_hex+"…";
+  try {
+    const data=await manualJSON("/api/activity-sessions/grid/message?session_id="+manualSelectedSessionID+"&can_id="+item.can_id+"&extended="+(item.extended?1:0));
+    const message=data.message;body.replaceChildren();
+    const heading=document.createElement("strong");heading.textContent=item.can_id_hex+" · "+item.frames+" frames · "+(item.extended?"extended":"standard");body.appendChild(heading);
+    const close=document.createElement("button");close.type="button";close.className="signal-activity-filter-button message-popover-close";close.textContent="× Close";
+    close.addEventListener("click",()=>{panel.hidden=true;panel.classList.remove("message-inspector-popover");manualGridSelectedMessageKey="";});body.appendChild(close);
+    const meta=document.createElement("p");meta.className="metric-note";meta.textContent="DLC "+message.dlc+" · showing "+message.frames+" recent frames. Hidden fields continue to be monitored.";body.appendChild(meta);
+    if(data.can_save_discoveries) { const save=document.createElement("button");save.type="button";save.className="signal-activity-filter-button";save.textContent="Name this CAN message";save.addEventListener("click",()=>saveGridMessageDiscovery(message,save));body.appendChild(save); }
+    const filters=new Map((data.field_filters||[]).map(filter=>[filter.start_bit+":"+filter.bit_length,filter]));
+    const addFilterControl=(container,startBit,bitLength,filter,label)=>{
+      if(filter&&filter.status==="reactivated") { const notice=document.createElement("span");notice.className="field-reactivated";notice.textContent="Changed — reinstated";container.appendChild(notice); }
+      else if(filter&&filter.status==="hidden") { const notice=document.createElement("span");notice.className="field-hidden";notice.textContent=manualSelectedSessionStatus==="active"?"Hidden · monitoring":"Hidden in this session";container.appendChild(notice); }
+      const canHide=manualSelectedSessionStatus==="active";
+      const canUnhide=!!filter&&filter.status==="hidden";
+      if(canHide||canUnhide) {
+        const action=canUnhide?"unhide":"hide";
+        const control=document.createElement("button");control.type="button";control.className="signal-activity-filter-button";control.textContent=action==="hide"?"Hide "+label:"Unhide "+label;
+        control.addEventListener("click",()=>applyManualGridFieldFilter(message,startBit,bitLength,action,control));container.appendChild(control);
+      }
+    };
+    for(const byte of message.bytes||[]) {
+      const row=document.createElement("div");row.className="byte-card";const title=document.createElement("strong");title.textContent="Byte "+byte.index+" · latest "+Number(byte.last_value).toString(16).padStart(2,"0").toUpperCase()+" · "+byte.changes+" changes";row.appendChild(title);
+      const byteFilter=filters.get(byte.start_bit+":8");addFilterControl(row,byte.start_bit,8,byteFilter,"byte "+byte.index);
+      if(byteFilter&&byteFilter.status==="hidden") { row.classList.add("field-collapsed");body.appendChild(row);continue; }
+      if(data.can_save_discoveries&&byte.changes>0) addFieldDiscoveryEditor(row,message,byte.start_bit,8);
+      const bits=document.createElement("div");bits.className="bit-grid";
+      for(const bit of byte.bits||[]) {
+        const bitKey=[message.network_id,message.can_id,message.extended?1:0,bit.start_bit,1,"little_endian"].join(":");
+        const previousBitState=manualBitLastStates.get(bitKey);const currentBitValue=Number(bit.last_value);const currentBitTransitions=Number(bit.transitions)||0;
+        const bitChanged=previousBitState!==undefined&&(previousBitState.value!==currentBitValue||previousBitState.transitions!==currentBitTransitions);
+        manualBitLastStates.set(bitKey,{value:currentBitValue,transitions:currentBitTransitions});
+        const cell=document.createElement("div");cell.className="bit-cell";if(bitChanged)cell.classList.add("is-bit-flashing");
+        const label=document.createElement("strong");label.textContent="Bit "+bit.start_bit;
+        const value=document.createElement("span");value.className="bit-value";value.textContent=String(currentBitValue);
+        const stat=document.createElement("div");stat.className="bit-stats";stat.textContent="0: "+bit.zero_count+" · 1: "+bit.one_count+" · changes: "+bit.transitions;
+        const bitFilter=filters.get(bit.start_bit+":1");
+        if(bitFilter&&bitFilter.status==="hidden") { cell.classList.add("field-collapsed");cell.appendChild(label);addFilterControl(cell,bit.start_bit,1,bitFilter,"bit "+bit.start_bit);bits.appendChild(cell);continue; }
+        cell.append(label,value,stat);
+        const actions=document.createElement("details");actions.className="bit-actions";const toggle=document.createElement("summary");toggle.textContent="⋯";toggle.title="Bit actions";actions.appendChild(toggle);
+        const content=document.createElement("div");content.className="bit-actions-content";addFilterControl(content,bit.start_bit,1,bitFilter,"bit "+bit.start_bit);
+        if(data.can_save_discoveries&&bit.transitions>0) addFieldDiscoveryEditor(cell,message,bit.start_bit,1);
+        actions.appendChild(content);cell.appendChild(actions);bits.appendChild(cell);
+      }
+      row.appendChild(bits);body.appendChild(row);
+    }
+  } catch(error) { body.textContent="Could not load message detail: "+error.message; }
+}
+async function applyManualGridFilter(action) {
+  if(!manualSelectedSessionID||(manualSelectedSessionStatus!=="active"&&action!=="restore")||manualGridFilterBusy)return;
+  manualGridFilterBusy=true;
+  try {
+    const names={hide_regular:"identify stable bytes and bits in regularly repeating messages",clear_to_now:"hide the current activity baseline and start a fresh observation window",restore:"unhide all manually hidden CAN IDs, bytes and bits"};
+    if(!window.confirm("Are you sure you want to "+names[action]+"? Raw CAN frames will be retained."))return;
+    if(action==="hide_regular") {
+      while(manualGridBusy)await new Promise(resolve=>setTimeout(resolve,25));
+      await pollManualGrid(true);
+    }
+    const result=await manualJSON("/api/activity-sessions/grid/filter",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({session_id:manualSelectedSessionID,action})});
+    await pollManualGrid(true);
+    setText("manual-grid-status",action==="clear_to_now"?"Baseline hidden through saved frame "+result.boundary_frame_id+". New changes will appear; previous field changes have been reset for monitoring.":action==="hide_regular"?"Hidden "+result.hidden_count+" stable byte/bit fields in regularly repeating messages. Hidden fields remain monitored; raw frames retained.":"Unhid all filtered CAN IDs, bytes and bits. Raw frames retained.");
+  } catch(error) { setText("manual-grid-status","Could not update grid filter: "+error.message); }
+  finally { manualGridFilterBusy=false; }
+}
+async function selectManualAnalysisMode(mode) {
+  if(manualActiveSessionID>0)return;
+  manualAnalysisMode=mode==="grid"?"grid":"control";
+  renderActivityMode();
+  try {
+    await manualJSON("/api/activity-preferences",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({default_mode:manualAnalysisMode})});
+    setText("manual-session-status","Default view saved for subsequent sessions.");
+  } catch(error) {
+    setText("manual-session-status","Could not save view: "+error.message);
+  }
+}
+$("manual-analysis-mode-control").addEventListener("click",()=>selectManualAnalysisMode("control"));
+$("manual-analysis-mode-grid").addEventListener("click",()=>selectManualAnalysisMode("grid"));
+$("manual-grid-label-toggle").addEventListener("click",()=>{manualGridCompact=!manualGridCompact;try{localStorage.setItem("can-grid-compact",manualGridCompact?"1":"0");}catch(error){}renderActivityMode();renderManualGrid();});
+$("manual-grid-hide-regular").addEventListener("click",()=>applyManualGridFilter("hide_regular"));
+$("manual-grid-clear").addEventListener("click",()=>applyManualGridFilter("clear_to_now"));
+$("manual-grid-restore").addEventListener("click",()=>applyManualGridFilter("restore"));
+function setText(id, value) {
+  const element = $(id);
+  if (element) element.textContent = value;
+}
+
+async function refresh() {
+  try {
+    const response = await fetch('/api/status', {cache:'no-store'});
+    if (!response.ok) throw new Error('HTTP ' + response.status);
+    const s = await response.json();
+
+
+    setText('selected-mode',s.network_type==='virtual'?'HOME':s.network_type==='physical'?'VAN':'Unavailable');
+    setText('selected-capture-source',s.capture_interface||'Unavailable');
+    setText('adapter', s.adapter_connected ? 'Detected' : 'Missing');
+    setText('adapter-note', s.adapter_connected ? 'CANable V2 · gs_usb' : 'USB adapter not detected');
+    setText('interface', s.capture_interface_exists ? (s.capture_interface_up ? 'UP' : (s.capture_interface_state || 'Unknown').toUpperCase()) : 'Missing');
+    setText('interface-note', s.capture_interface ? 'Selected capture interface ' + s.capture_interface : 'Selected capture interface unavailable');
+    setText('frames', s.database_frames.toLocaleString());
+    setText('captures', s.database_captures.toLocaleString());
+    setText('messages', s.database_messages.toLocaleString());
+    setText('receiver-status',s.receiver_running?'Running':'Waiting');
+    const statusDot=$('system-status-dot');
+    if(statusDot)statusDot.className='dot '+(s.receiver_running?'good':'warn');
+    setText('usb-detail', s.adapter_connected ? 'Detected · 1d50:606f' : 'Not detected');
+    setText('can-detail', s.capture_interface_exists ? s.capture_interface_state : 'Not present');
+    setText('odometer',s.odometer_ready ? 'ODO · ' + new Intl.NumberFormat('en-GB',{maximumFractionDigits:0}).format(s.odometer_miles) + ' mi' : 'ODO · ' + (s.odometer_status || 'Waiting for VAN'));
+    setText('clock',new Date(s.server_time).toLocaleTimeString());
+    setText('updated', 'Updated ' + new Date(s.server_time).toLocaleTimeString());
+    setText('refresh-state', 'Live · refreshes every 3 seconds');
+  } catch (error) {
+    setText('refresh-state', 'Connection lost');
+    setText('clock', 'Offline');
+    const statusDot=$('system-status-dot');
+    if(statusDot)statusDot.className='dot bad';
+  }
+}
+
+function manualMessageIdentity(message) {
+  return [Number(message.network_id),Number(message.can_id),message.extended?1:0].join(':');
+}
+function renderManualDiscoveries() {
+  const list=$('manual-discovery-list');
+  if(!list)return;
+  list.replaceChildren();
+  const totalManualDiscoveries=manualDiscoveries.length+manualFieldDiscoveries.length;
+  $('manual-discovery-count').textContent=totalManualDiscoveries+' registered';
+  setText('manual-overview-discoveries',totalManualDiscoveries.toLocaleString());
+  const makeSection=(title,items,isField)=>{
+    const section=document.createElement('section');section.className='discovery-section';
+    const heading=document.createElement('h3');heading.className='discovery-section-title';
+    heading.textContent=title+' · '+items.length;section.appendChild(heading);
+    let shown=0;
+    for(const item of items){
+      const field=isField?(item.bit_length===1?'Bit '+item.start_bit:'Bits '+item.start_bit+'–'+(item.start_bit+item.bit_length-1)):'CAN message';
+      const canID='0x'+Number(item.can_id).toString(16).toUpperCase();
+      const valueLabels=isField?Object.entries(item.value_map||{}).map(([value,label])=>value+' '+label).join(' '):'';
+      const searchable=[item.name,item.category,item.description,valueLabels,canID,field,item.extended?'extended':'standard',item.network_id].join(' ').toLowerCase();
+      if(manualDiscoveryFilter&&!searchable.includes(manualDiscoveryFilter))continue;
+      shown++;
+      const row=document.createElement('div');row.className='discovery-row';
+      const detail=document.createElement('div');detail.className='discovery-row-detail';
+      const name=document.createElement('strong');name.textContent=item.name+' · '+item.category;
+      const meta=document.createElement('div');meta.className='discovery-row-meta';
+      meta.textContent=canID+' · '+field+' · '+(item.extended?'extended':'standard')+' · network '+item.network_id+' · session #'+item.source_session_id;
+      detail.append(name,meta);
+      if(isField){
+        const definition=document.createElement('div');definition.className='discovery-row-description';
+        const labels=Object.entries(item.value_map||{}).map(([value,label])=>value+' = '+label).join(' · ');
+        definition.textContent=(item.signal_type||'unsigned')+' · '+(item.signed?'signed':'unsigned')+
+          ' · ×'+item.scale+' '+(item.offset?'offset '+item.offset+' ':'')+(item.unit||'')+
+          ' · '+(item.status||'provisional')+' · confidence '+Math.round(Number(item.confidence||0)*100)+'%'+
+          (labels?' · '+labels:'');
+        detail.appendChild(definition);
+      }
+      if(item.description){const description=document.createElement('div');description.className='discovery-row-description';description.textContent=item.description;detail.appendChild(description);}
+      const remove=document.createElement('button');remove.type='button';remove.className='signal-activity-filter-button';remove.textContent='Remove';remove.setAttribute('aria-label','Remove '+item.name);
+      remove.addEventListener('click',async()=>{
+        remove.disabled=true;
+        try{
+          await manualJSON(isField?'/api/discoveries/manual-fields':'/api/discoveries/manual-messages',{
+            method:'DELETE',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:item.id})
+          });
+          await refreshManualDiscoveries();
+          if(manualActivityPayload)renderManualActivity();
+        }catch(error){setText('manual-discovery-count','Could not remove: '+error.message);remove.disabled=false;}
+      });
+      row.append(detail,remove);section.appendChild(row);
+    }
+    if(!shown){
+      const empty=document.createElement('p');empty.className='metric-note';
+      empty.textContent=manualDiscoveryFilter?'No matching '+title.toLowerCase()+'.':'None registered yet.';
+      section.appendChild(empty);
+    }
+    list.appendChild(section);
+  };
+  makeSection('Message discoveries',manualDiscoveries,false);
+  makeSection('Field discoveries',manualFieldDiscoveries,true);
+  if(!totalManualDiscoveries){
+    const empty=document.createElement('div');empty.className='placeholder';
+    const strong=document.createElement('strong');strong.textContent='No discoveries registered yet';
+    const note=document.createElement('span');note.textContent='Open a message in Signal Activity and name the message or individual fields you have identified.';
+    empty.append(strong,note);list.appendChild(empty);
+  }
+}
+async function refreshManualDiscoveries() {
+  const [messages,fields]=await Promise.all([
+    manualJSON('/api/discoveries/manual-messages'),
+    manualJSON('/api/discoveries/manual-fields')
+  ]);
+  manualDiscoveries=messages.discoveries||[];
+  manualFieldDiscoveries=fields.discoveries||[];
+  renderManualDiscoveries();
+}
+function manualFieldIdentity(message,startBit,bitLength) {
+  return [Number(message.network_id),Number(message.can_id),message.extended?1:0,
+    Number(startBit),Number(bitLength),'little_endian'].join(':');
+}
+function addFieldDiscoveryEditor(container,message,startBit,bitLength) {
+  const canAnnotate=['completed','interrupted'].includes(manualSelectedSessionStatus);
+  const existing=manualFieldDiscoveries.find(item=>manualFieldIdentity(item,item.start_bit,item.bit_length)===
+    manualFieldIdentity(message,startBit,item.bit_length));
+  const wrap=document.createElement('div');wrap.style.cssText='margin-top:7px';
+  const open=document.createElement('button');open.type='button';open.className='signal-activity-filter-button';
+  open.textContent=existing?'Edit signal definition':'Define this '+(bitLength===8?'byte':'bit');
+  open.disabled=!canAnnotate;
+  open.setAttribute('aria-expanded','false');
+  const editor=document.createElement('div');editor.hidden=true;
+  editor.style.cssText='display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:7px;padding:10px 0';
+  const field=(labelText,element,wide=false)=>{
+    const label=document.createElement('label');label.textContent=labelText;
+    label.style.cssText='display:flex;flex-direction:column;gap:3px;min-width:0;font-size:11px;color:var(--muted)'+(wide?';grid-column:1/-1':'');
+    element.style.cssText='width:100%;min-width:0;padding:7px;border:1px solid var(--line);border-radius:7px;background:var(--panel2);color:var(--text);font:inherit';
+    label.appendChild(element);editor.appendChild(label);return element;
+  };
+  const name=field('Signal name',Object.assign(document.createElement('input'),{type:'text',maxLength:120,placeholder:'e.g. Brake pedal'}),true);
+  name.value=existing?.name||'';
+  const category=field('Category',Object.assign(document.createElement('input'),{type:'text',maxLength:80,placeholder:'Body, engine, lighting…'}));
+  category.value=existing?.category||'';
+  const length=field('Signal length (bits)',document.createElement('select'));
+  for(let n=1;n<=64-startBit;n++){const option=document.createElement('option');option.value=String(n);option.textContent=String(n);length.appendChild(option);}
+  length.value=String(existing?.bit_length||bitLength);
+  const type=field('Signal type',document.createElement('select'));
+  for(const [value,label] of [['boolean','Boolean'],['unsigned','Unsigned integer'],['signed','Signed integer'],['enum','Enumerated values']]){
+    const option=document.createElement('option');option.value=value;option.textContent=label;type.appendChild(option);
+  }
+  type.value=existing?.signal_type|| (bitLength===1?'boolean':'unsigned');
+  const scale=field('Scale',Object.assign(document.createElement('input'),{type:'number',step:'any',value:String(existing?.scale??1)}));
+  const offset=field('Offset',Object.assign(document.createElement('input'),{type:'number',step:'any',value:String(existing?.offset??0)}));
+  const unit=field('Unit',Object.assign(document.createElement('input'),{type:'text',maxLength:32,placeholder:'e.g. % or km/h'}));
+  unit.value=existing?.unit||'';
+  const minimum=field('Minimum',Object.assign(document.createElement('input'),{type:'number',step:'any',placeholder:'Optional'}));
+  minimum.value=existing?.minimum??'';
+  const maximum=field('Maximum',Object.assign(document.createElement('input'),{type:'number',step:'any',placeholder:'Optional'}));
+  maximum.value=existing?.maximum??'';
+  const confidence=field('Confidence (0–1)',Object.assign(document.createElement('input'),{type:'number',min:'0',max:'1',step:'0.05',value:String(existing?.confidence??0)}));
+  const status=field('Definition status',document.createElement('select'));
+  for(const value of ['provisional','confirmed']){const option=document.createElement('option');option.value=value;option.textContent=value==='confirmed'?'Confirmed':'Provisional';status.appendChild(option);}
+  status.value=existing?.status||'provisional';
+  const valueMap=field('Value labels (one per line: raw value = meaning)',Object.assign(document.createElement('textarea'),{rows:3,placeholder:'0 = Released\n1 = Pressed'}),true);
+  valueMap.value=Object.entries(existing?.value_map||{}).map(([value,label])=>value+' = '+label).join('\n')||
+    (type.value==='boolean'?'0 = Inactive\n1 = Active':'');
+  const description=field('Notes',Object.assign(document.createElement('textarea'),{rows:2,maxLength:500,placeholder:'Optional notes'}),true);
+  description.value=existing?.description||'';
+  const save=document.createElement('button');save.type='button';save.className='signal-activity-filter-button';
+  save.textContent=existing?'Save signal changes':'Register signal';save.disabled=!canAnnotate;save.style.gridColumn='1/-1';
+  save.addEventListener('click',async()=>{
+    const labels={};
+    for(const line of valueMap.value.split('\n')){
+      if(!line.trim())continue;
+      const parts=line.split('=');
+      if(parts.length<2||!parts[0].trim()||!parts.slice(1).join('=').trim()){
+        setText('manual-session-status','Value labels must use the format 0 = Released.');return;
+      }
+      labels[parts[0].trim()]=parts.slice(1).join('=').trim();
+    }
+    save.disabled=true;
+    try{
+      await manualJSON('/api/discoveries/manual-fields',{method:'POST',headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({session_id:manualSelectedSessionID,network_id:message.network_id,can_id:message.can_id,
+          extended:message.extended,start_bit:startBit,bit_length:Number(length.value),byte_order:'little_endian',
+          name:name.value,category:category.value,description:description.value,signal_type:type.value,
+          signed:type.value==='signed',value_map:labels,scale:Number(scale.value),offset:Number(offset.value),
+          unit:unit.value,minimum:minimum.value===''?null:Number(minimum.value),
+          maximum:maximum.value===''?null:Number(maximum.value),confidence:Number(confidence.value),status:status.value})});
+      await refreshManualDiscoveries();renderManualActivity();
+      setText('manual-session-status','Saved signal definition: '+name.value.trim()+'. It will be available in future sessions.');
+    }catch(error){setText('manual-session-status','Could not save signal: '+error.message);save.disabled=false;}
+  });
+  open.addEventListener('click',()=>{editor.hidden=!editor.hidden;open.setAttribute('aria-expanded',editor.hidden?'false':'true');});
+  editor.appendChild(save);wrap.append(open,editor);container.appendChild(wrap);
+}
+function manualSignalRawValue(definition,message) {
+  let raw=0n;
+  for(let bit=0;bit<definition.bit_length;bit++){
+    const absolute=definition.start_bit+bit;
+    const byte=(message.bytes||message.visibleBytes||[]).find(item=>Math.floor(absolute/8)===item.index);
+    const sample=byte?.bits?.find(item=>Number(item.start_bit)===absolute);
+    if(!sample)return null;
+    if(Number(sample.last_value))raw|=(1n<<BigInt(bit));
+  }
+  return raw;
+}
+function manualSignalDisplay(definition,message) {
+  const raw=manualSignalRawValue(definition,message);if(raw===null)return 'Waiting for complete signal sample';
+  let numeric=Number(raw);
+  if(definition.signed&&definition.bit_length<64){
+    const sign=1n<<BigInt(definition.bit_length-1);
+    if((raw&sign)!==0n)numeric=Number(raw-(1n<<BigInt(definition.bit_length)));
+  }else if(definition.signed&&definition.bit_length===64){numeric=Number(BigInt.asIntN(64,raw));}
+  const label=definition.value_map?.[String(numeric)];
+  if(label!==undefined)return String(numeric)+' · '+label;
+  const physical=numeric*Number(definition.scale??1)+Number(definition.offset??0);
+  return String(physical)+(definition.unit?' '+definition.unit:'');
+}
+
+function manualNoiseIdentity(item) {
+  return [Number(item.network_id),Number(item.can_id),item.extended?1:0,
+    Number(item.start_bit),Number(item.bit_length),String(item.byte_order)].join(':');
+}
+async function manualJSON(url, options={}) {
+  const response=await fetch(url,{cache:'no-store',...options});
+  const data=await response.json();
+  if(!response.ok) throw new Error(data.error||'Request failed');
+  return data;
+}
+function renderManualNoiseList() {
+  const list=$('manual-noise-list');
+  if(!list)return;
+  list.replaceChildren();
+  if(!manualNoiseRecords.length){list.textContent='No manual background-noise exclusions registered.';return;}
+  for(const item of manualNoiseRecords){
+    const row=document.createElement('div');
+    row.style.cssText='display:flex;gap:10px;align-items:center;justify-content:space-between;padding:6px 0;border-bottom:1px solid var(--line)';
+    const label=document.createElement('span');
+    label.textContent='0x'+Number(item.can_id).toString(16).toUpperCase()+
+      ' · '+(item.bit_length===8?'byte '+Math.floor(item.start_bit/8):'bit '+item.start_bit)+
+      ' · '+(item.extended?'extended':'standard');
+    const remove=document.createElement('button');
+    remove.type='button';remove.className='signal-activity-filter-button';remove.textContent='Restore';
+    remove.addEventListener('click',async()=>{
+      try {
+        await manualJSON('/api/activity-sessions/background-noise',{method:'DELETE',
+          headers:{'Content-Type':'application/json'},body:JSON.stringify({id:item.id})});
+        await refreshManualNoise();renderManualActivity();
+      } catch(error) { setText('manual-session-status','Could not restore exclusion: '+error.message); }
+    });
+    row.append(label,remove);list.appendChild(row);
+  }
+}
+async function refreshManualNoise() {
+  const data=await manualJSON('/api/activity-sessions/background-noise');
+  manualNoiseRecords=data.background_noise||[];
+  renderManualNoiseList();
+}
+function updateManualSessionControls() {
+  const selectedIsActive=manualSelectedSessionID>0 &&
+    manualSelectedSessionID===manualActiveSessionID &&
+    manualSelectedSessionStatus==='active';
+  $('manual-session-end').disabled=!selectedIsActive;
+  $('manual-session-start').disabled=manualActiveSessionID>0;
+}
+async function refreshManualSessions(preferredSessionID=0) {
+  const data=await manualJSON('/api/activity-sessions');
+  const sessions=data.sessions||[];
+  const active=sessions.find(item=>item.status==='active')||null;
+  manualActiveSessionID=active?Number(active.id):0;
+  // Resume an active session automatically. A completed session is retained
+  // only when the current page explicitly asks to keep that workspace.
+  const preferred=Number(preferredSessionID)||0;
+  const current=active||(preferred?sessions.find(item=>Number(item.id)===preferred):null)||null;
+  manualSelectedSessionID=current?Number(current.id):0;
+  manualSelectedSessionStartFrameID=current?Number(current.start_frame_id)||1:1;
+  manualSelectedSessionStatus=current?current.status:'';
+  if(current&&current.analysis_mode){manualCurrentSessionMode=current.analysis_mode;if(active){manualAnalysisMode=current.analysis_mode;}}else{manualCurrentSessionMode=manualAnalysisMode;}renderActivityMode();
+  manualSessionStatus=manualSelectedSessionStatus;
+  updateManualSessionControls();
+  setText('manual-session-status',active
+    ? 'Session #'+active.id+' is recording activity; receiver remains running.'
+    : current?'Current session #'+current.id+' is '+current.status+'. Start a new session when ready.'
+    :'No current session. Start one when ready; receiver remains running.');
+}
+function renderManualActivity() {
+  const root=$('manual-activity-list');
+  if(!root)return;
+  root.replaceChildren();
+  const payload=manualActivityPayload;
+  const canAnnotate=!!payload&&(payload.session.status==='completed'||payload.session.status==='interrupted');
+  if(!payload){
+    root.textContent='Select a session and refresh its activity.';
+    setText('manual-session-summary','Choose a session to inspect raw CAN activity.');
+    return;
+  }
+  if(!canAnnotate)setText('manual-session-summary','Session is still recording. End this session before registering background noise or discoveries.');
+  const activeNoise=new Set(manualNoiseRecords.map(manualNoiseIdentity));
+  const messages=(payload.messages||[]).map(message=>{
+    const visibleBytes=(message.bytes||[]).filter(byte=>{
+      const byteKey=[message.network_id,message.can_id,message.extended?1:0,byte.start_bit,8,'little_endian'].join(':');
+      if(activeNoise.has(byteKey))return false;
+      return (byte.bits||[]).some(bit=>!activeNoise.has([message.network_id,message.can_id,message.extended?1:0,bit.start_bit,1,'little_endian'].join(':')));
+    });
+    return {...message,visibleBytes};
+  }).filter(message=>message.visibleBytes.length>0);
+  let changedBits=0;
+  for(const message of messages){
+    for(const byte of message.visibleBytes){
+      for(const bit of byte.bits||[]){
+        const bitKey=[message.network_id,message.can_id,message.extended?1:0,bit.start_bit,1,'little_endian'].join(':');
+        if((bit.transitions>0||(payload.baseline_applied&&bit.baseline_changed))&&!activeNoise.has(bitKey))changedBits++;
+      }
+    }
+  }
+  setText('manual-session-summary',(payload.frame_count||0).toLocaleString()+' frames · '+
+    messages.length.toLocaleString()+' CAN messages · '+changedBits.toLocaleString()+
+    ' unexcluded changed bits · '+(payload.measurement_only?'raw measurements only':''));
+  const keyFor=message=>manualMessageIdentity(message);
+  if(manualSelectedMessageKey&&!messages.some(message=>keyFor(message)===manualSelectedMessageKey))manualSelectedMessageKey='';
+  const filtered=messages.filter(message=>{
+    if(!manualMessageFilter)return true;
+    return [message.can_id_hex,'0x'+Number(message.can_id).toString(16).toUpperCase(),
+      message.extended?'extended':'standard',message.frames,message.network_id].join(' ').toLowerCase().includes(manualMessageFilter);
+  });
+  if(manualSelectedMessageKey&&!filtered.some(message=>keyFor(message)===manualSelectedMessageKey))manualSelectedMessageKey='';
+  const workspace=document.createElement('div');workspace.className='activity-workspace';
+  workspace.dataset.mobileState='list';
+  const browser=document.createElement('section');browser.className='message-browser';
+  browser.setAttribute('aria-label','CAN message browser');
+  const browserHead=document.createElement('div');browserHead.className='message-browser-head';
+  const browserTitle=document.createElement('strong');browserTitle.textContent='CAN messages';
+  const browserCount=document.createElement('span');browserCount.className='metric-note';browserCount.textContent=filtered.length+' of '+messages.length;
+  const bulkButton=document.createElement('button');bulkButton.type='button';bulkButton.className='signal-activity-filter-button';
+  bulkButton.textContent='Exclude baseline';
+  bulkButton.disabled=!manualSelectedSessionID||manualSelectedSessionStatus!=='active';
+  bulkButton.title='Snapshot the activity so far as a baseline. Hide unchanged background traffic and show subsequent changes.';
+  bulkButton.addEventListener('click',()=>resetManualActivityWindow(bulkButton));
+  browserHead.append(browserTitle,browserCount,bulkButton);
+  const browserList=document.createElement('div');browserList.className='message-browser-list';
+  if(!filtered.length){
+    if(!messages.length){
+      const empty=document.createElement('div');empty.className='placeholder';
+      const strong=document.createElement('strong');strong.textContent=payload.baseline_applied?'Baseline excluded · waiting for control activity':'No visible CAN activity';
+      const note=document.createElement('span');note.textContent=payload.baseline_applied?'Unchanged background messages are hidden. Operate a switch or pedal to reveal related CAN activity.':'Start observing live CAN messages, then exclude the baseline before testing controls.';
+      empty.append(strong,note);browserList.appendChild(empty);
+    }else{
+      const empty=document.createElement('p');empty.className='metric-note';empty.textContent='No messages match this search.';
+      browserList.appendChild(empty);
+    }
+  }
+  for(const message of filtered){
+    const key=keyFor(message);
+    const item=document.createElement('button');item.type='button';item.className='message-list-item';
+    item.setAttribute('aria-pressed',key===manualSelectedMessageKey?'true':'false');
+    const previousSeen=manualMessageLastSeen.get(key)||'';
+    item.classList.toggle('is-live-active',!!message.last_seen&&message.last_seen!==previousSeen);
+    manualMessageLastSeen.set(key,message.last_seen||previousSeen);
+    const top=document.createElement('span');top.className='message-list-top';
+    const id=document.createElement('span');id.className='message-list-id mono';id.textContent=message.can_id_hex;
+    const count=document.createElement('span');count.className='metric-note';count.textContent=message.frames.toLocaleString()+' frames';
+    top.append(id,count);
+    const meta=document.createElement('span');meta.className='message-list-meta';
+    meta.textContent=(message.extended?'Extended':'Standard')+' · '+message.visibleBytes.length+' visible bytes';
+    item.append(top,meta);
+    item.addEventListener('click',()=>{manualSelectedMessageKey=key;renderManualActivity();});
+    browserList.appendChild(item);
+  }
+  browser.append(browserHead,browserList);
+  const inspector=document.createElement('section');inspector.className='message-inspector';
+  inspector.setAttribute('aria-label','Selected CAN message inspector');
+  const selected=messages.find(message=>keyFor(message)===manualSelectedMessageKey);
+  if(!selected){
+    const empty=document.createElement('div');empty.className='placeholder';
+    const strong=document.createElement('strong');strong.textContent='Select a CAN message';
+    const note=document.createElement('span');note.textContent='Choose a message from the list to inspect its byte and bit activity.';
+    empty.append(strong,note);inspector.appendChild(empty);
+  }else{
+    const head=document.createElement('div');head.className='message-inspector-head';
+    const title=document.createElement('div');title.className='message-inspector-title';
+    const canID=document.createElement('div');canID.className='can-id';canID.textContent=selected.can_id_hex;
+    const meta=document.createElement('div');meta.className='metric-note';
+    meta.textContent=(selected.extended?'Extended':'Standard')+' frame · network '+selected.network_id+' · '+selected.frames.toLocaleString()+' frames';
+    title.append(canID,meta);
+    const back=document.createElement('button');back.type='button';back.className='signal-activity-filter-button inspector-close';back.textContent='× Close';
+    back.setAttribute('aria-label','Close CAN message details');
+    back.addEventListener('click',()=>{manualSelectedMessageKey='';renderManualActivity();});
+    head.append(title,back);inspector.appendChild(head);
+    const body=document.createElement('div');body.className='message-inspector-body';
+    const signalDefinitions=manualFieldDiscoveries.filter(definition=>
+      Number(definition.network_id)===Number(selected.network_id)&&Number(definition.can_id)===Number(selected.can_id)&&
+      !!definition.extended===!!selected.extended);
+    if(signalDefinitions.length){
+      const known=document.createElement('section');known.className='byte-card';
+      const knownTitle=document.createElement('strong');knownTitle.textContent='Registered signal definitions';known.appendChild(knownTitle);
+      for(const definition of signalDefinitions){
+        const row=document.createElement('div');row.className='status-row';
+        const label=document.createElement('span');label.textContent=definition.name+' · bits '+definition.start_bit+'–'+(definition.start_bit+definition.bit_length-1);
+        const value=document.createElement('strong');value.textContent=manualSignalDisplay(definition,selected);
+        row.append(label,value);known.appendChild(row);
+      }
+      body.appendChild(known);
+    }
+    const existing=manualDiscoveries.find(item=>manualMessageIdentity(item)===manualMessageIdentity(selected));
+    const editor=document.createElement('div');editor.className='message-editor';
+    const editorHeading=document.createElement('strong');editorHeading.textContent='Message discovery';
+    const editorFields=document.createElement('div');editorFields.className='message-editor-fields';
+    const nameInput=document.createElement('input');nameInput.type='text';nameInput.maxLength=120;nameInput.placeholder='Message name';nameInput.value=existing?.name||'';nameInput.setAttribute('aria-label','Message name');
+    const nameLabel=document.createElement('label');nameLabel.textContent='Name';nameLabel.appendChild(nameInput);
+    const categoryInput=document.createElement('input');categoryInput.type='text';categoryInput.maxLength=80;categoryInput.placeholder='e.g. Body, Engine, Lighting';categoryInput.value=existing?.category||'';categoryInput.setAttribute('aria-label','Message category');
+    const categoryLabel=document.createElement('label');categoryLabel.textContent='Category';categoryLabel.appendChild(categoryInput);
+    const descriptionInput=document.createElement('textarea');descriptionInput.maxLength=500;descriptionInput.rows=2;descriptionInput.placeholder='Optional notes about this message';descriptionInput.value=existing?.description||'';descriptionInput.setAttribute('aria-label','Message notes');
+    const descriptionLabel=document.createElement('label');descriptionLabel.textContent='Notes';descriptionLabel.appendChild(descriptionInput);
+    const save=document.createElement('button');save.type='button';save.className='signal-activity-filter-button';save.textContent=existing?'Update message discovery':'Save message discovery';save.disabled=!canAnnotate;
+    save.addEventListener('click',async()=>{
+      save.disabled=true;
+      try{
+        await manualJSON('/api/discoveries/manual-messages',{method:'POST',headers:{'Content-Type':'application/json'},
+          body:JSON.stringify({session_id:manualSelectedSessionID,network_id:selected.network_id,can_id:selected.can_id,
+            extended:selected.extended,name:nameInput.value,category:categoryInput.value,description:descriptionInput.value})});
+        await refreshManualDiscoveries();
+        setText('manual-session-status','Saved '+nameInput.value.trim()+' in '+categoryInput.value.trim()+'.');
+        save.textContent='Update message discovery';
+      }catch(error){setText('manual-session-status','Could not save discovery: '+error.message);save.disabled=false;}
+    });
+    editorFields.append(nameLabel,categoryLabel,descriptionLabel);
+    editor.append(editorHeading,editorFields,save);body.appendChild(editor);
+    for(const byte of selected.visibleBytes){
+      const byteKey=[selected.network_id,selected.can_id,selected.extended?1:0,byte.start_bit,8,'little_endian'].join(':');
+      const visibleBits=(byte.bits||[]).filter(bit=>!activeNoise.has([selected.network_id,selected.can_id,selected.extended?1:0,bit.start_bit,1,'little_endian'].join(':')));
+      const excludedBits=(byte.bits||[]).length-visibleBits.length;
+      const card=document.createElement('section');card.className='byte-card';
+      const byteHead=document.createElement('div');byteHead.className='byte-head';
+      const stats=document.createElement('div');
+      const byteTitle=document.createElement('strong');
+      byteTitle.textContent='Byte '+byte.index;
+      const byteStats=document.createElement('div');byteStats.className='byte-stats';
+      byteStats.textContent=byte.samples+' samples · '+byte.changes+' changes · '+byte.unique_values+' distinct values'+(payload.baseline_applied&&byte.baseline_changed?' · differs from baseline':'')+(excludedBits?' · '+excludedBits+' excluded bits':'');
+      stats.append(byteTitle,byteStats);
+      byteHead.appendChild(stats);
+      if(!excludedBits&&(byte.changes>0||(payload.baseline_applied&&byte.baseline_changed))){
+        const byteActions=document.createElement('div');byteActions.className='inspector-actions';
+        addFieldDiscoveryEditor(byteActions,selected,byte.start_bit,8);
+        const markByte=document.createElement('button');markByte.type='button';markByte.className='signal-activity-filter-button';
+        markByte.textContent='Mark byte as background';markByte.disabled=!canAnnotate||activeNoise.has(byteKey);
+        markByte.addEventListener('click',()=>markManualNoise(selected,byte.start_bit,8,markByte));
+        byteActions.appendChild(markByte);byteHead.appendChild(byteActions);
+      }
+      card.appendChild(byteHead);
+      const bitGrid=document.createElement('div');bitGrid.className='bit-grid';
+      for(const bit of visibleBits){
+        const bitKey=[selected.network_id,selected.can_id,selected.extended?1:0,bit.start_bit,1,'little_endian'].join(':');
+        const previousBitState=manualBitLastStates.get(bitKey);
+        const currentBitValue=Number(bit.last_value);
+        const currentBitTransitions=Number(bit.transitions)||0;
+        const bitChanged=previousBitState!==undefined&&
+          (previousBitState.value!==currentBitValue||previousBitState.transitions!==currentBitTransitions);
+        manualBitLastStates.set(bitKey,{value:currentBitValue,transitions:currentBitTransitions});
+        const cell=document.createElement('div');cell.className='bit-cell '+(bit.transitions>0||(payload.baseline_applied&&bit.baseline_changed)?'is-active':'is-quiet');
+        if(bitChanged)cell.classList.add('is-bit-flashing');
+        const bitLabel=document.createElement('strong');bitLabel.textContent='Bit '+bit.start_bit;
+        const bitValue=document.createElement('span');bitValue.className='bit-value';bitValue.textContent=String(currentBitValue);
+        const bitStats=document.createElement('div');bitStats.className='bit-stats';
+        bitStats.textContent='0: '+bit.zero_count+' · 1: '+bit.one_count+' · changes: '+bit.transitions;
+        cell.append(bitLabel,bitValue,bitStats);
+        if(bit.transitions>0||(payload.baseline_applied&&bit.baseline_changed)){
+          addFieldDiscoveryEditor(cell,selected,bit.start_bit,1);
+          const actions=document.createElement('details');actions.className='bit-actions';
+          const actionToggle=document.createElement('summary');actionToggle.textContent='⋯';
+          actionToggle.title='Bit actions';actions.appendChild(actionToggle);
+          const actionContent=document.createElement('div');actionContent.className='bit-actions-content';
+          const markBit=document.createElement('button');markBit.type='button';markBit.className='signal-activity-filter-button';
+          markBit.textContent='Mark background';markBit.disabled=!canAnnotate||activeNoise.has(bitKey);
+          markBit.addEventListener('click',()=>markManualNoise(selected,bit.start_bit,1,markBit));
+          actionContent.appendChild(markBit);actions.appendChild(actionContent);cell.appendChild(actions);
+        }else{
+          const quiet=document.createElement('div');quiet.className='bit-stats';quiet.textContent='No observed transitions';cell.appendChild(quiet);
+        }
+        bitGrid.appendChild(cell);
+      }
+      card.appendChild(bitGrid);body.appendChild(card);
+    }
+    inspector.appendChild(body);
+  }
+  workspace.append(browser);
+  root.appendChild(workspace);
+  if(selected){
+    const popover=document.createElement('div');popover.className='message-inspector-popover';
+    popover.setAttribute('role','presentation');
+    popover.addEventListener('click',event=>{
+      if(event.target===popover){manualSelectedMessageKey='';renderManualActivity();}
+    });
+    inspector.setAttribute('role','dialog');inspector.setAttribute('aria-modal','true');
+    inspector.setAttribute('aria-label','Live CAN message byte and bit activity');
+    popover.appendChild(inspector);root.appendChild(popover);
+  }
+}
+async function loadManualActivity(force=false) {
+  if(manualActivityBusy&&!force)return false;
+  const sessionID=manualSelectedSessionID;
+  const requestID=++manualActivityRequestID;
+  if(!sessionID){
+    manualActivityBusy=false;manualActivityPayload=null;manualSelectedSessionStatus='';manualSelectedMessageKey='';
+    renderManualActivity();
+    setText('manual-session-summary','Choose a session to inspect raw CAN activity.');
+    setText('manual-session-status','No session selected.');
+    updateManualSessionControls();
+    return false;
+  }
+  manualActivityBusy=true;
+  try {
+    const [activity,noise,messages,fields]=await Promise.all([
+      manualJSON('/api/activity-sessions/activity?session_id='+sessionID),
+      manualJSON('/api/activity-sessions/background-noise'),
+      manualJSON('/api/discoveries/manual-messages'),
+      manualJSON('/api/discoveries/manual-fields')
+    ]);
+    if(requestID!==manualActivityRequestID||sessionID!==manualSelectedSessionID)return false;
+    manualActivityPayload=activity;
+    manualNoiseRecords=noise.background_noise||[];
+    manualDiscoveries=messages.discoveries||[];
+    manualFieldDiscoveries=fields.discoveries||[];
+    manualSelectedSessionStatus=activity.session.status;
+    renderManualDiscoveries();renderManualActivity();renderManualNoiseList();updateManualSessionControls();
+    setText('manual-session-status','Showing session #'+sessionID+' · '+activity.session.status);
+    return true;
+  } catch(error) {
+    if(requestID===manualActivityRequestID&&sessionID===manualSelectedSessionID)
+      setText('manual-session-status','Could not load raw activity: '+error.message);
+    return false;
+  } finally {
+    if(requestID===manualActivityRequestID)manualActivityBusy=false;
+  }
+}
+async function resetManualActivityWindow(button) {
+  if(!manualSelectedSessionID||manualSelectedSessionStatus!=='active'||button.disabled)return;
+  if(!window.confirm('Exclude the activity observed so far as the baseline? Unchanged background traffic will be hidden; new messages and changes to previously stable bits will appear. Raw CAN frames, the session, discoveries and persistent exclusions will be retained.'))return;
+  button.disabled=true;
+  try{
+    const result=await manualJSON('/api/activity-sessions/activity/reset',{method:'POST',
+      headers:{'Content-Type':'application/json'},body:JSON.stringify({session_id:manualSelectedSessionID})});
+    manualSelectedMessageKey='';
+    manualMessageLastSeen.clear();
+    await loadManualActivity(true);
+    setText('manual-session-status','Baseline excluded ('+result.baseline_messages+' messages, '+result.baseline_bits+' bits). Showing new or changed activity. Raw CAN frames and discoveries retained.');
+  }catch(error){setText('manual-session-status','Could not exclude baseline: '+error.message);button.disabled=false;}
+}
+async function markManualNoise(message,startBit,bitLength,button) {
+  if(!manualSelectedSessionID || !['completed','interrupted'].includes(manualSelectedSessionStatus) || button.disabled)return;
+  button.disabled=true;
+  try {
+    const data=await manualJSON('/api/activity-sessions/background-noise',{method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({session_id:manualSelectedSessionID,network_id:message.network_id,
+        can_id:message.can_id,extended:message.extended,start_bit:startBit,
+        bit_length:bitLength,byte_order:'little_endian'})});
+    await refreshManualNoise();
+    renderManualActivity();
+    setText('manual-session-status',(data.added?'Registered':'Already registered')+
+      ' '+(bitLength===8?'byte '+Math.floor(startBit/8):'bit '+startBit)+
+      ' from '+message.can_id_hex+' ('+data.changes+' observed changes).');
+  } catch(error) {
+    button.disabled=false;
+    setText('manual-session-status','Selection not registered: '+error.message);
+  }
+}
+$('manual-session-start').addEventListener('click',async()=>{
+  const startButton=$('manual-session-start');
+  if(startButton.disabled)return;
+  startButton.disabled=true;
+  let data;
+  try {
+    data=await manualJSON('/api/activity-sessions/start',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({analysis_mode:manualAnalysisMode})});
+  } catch(error) {
+    try {await refreshManualSessions(manualSelectedSessionID);} catch(refreshError) {}
+    setText('manual-session-status','Start request failed or was not confirmed: '+error.message+'. Check the session list before trying again.');
+    updateManualSessionControls();return;
+  }
+  const createdSessionID=Number(data.session.id);
+  manualSelectedMessageKey='';
+  manualSelectedSessionID=createdSessionID;manualSelectedSessionStatus='active';
+  manualActiveSessionID=createdSessionID;manualActivityPayload=null;
+  updateManualSessionControls();
+  try {
+    await refreshManualSessions(createdSessionID);
+  } catch(error) {
+    setText('manual-session-status','Session #'+createdSessionID+' started, but the session list could not be refreshed: '+error.message);
+  }
+  manualCurrentSessionMode=manualAnalysisMode;renderActivityMode();
+  const activityLoaded=manualCurrentSessionMode==='grid'?(startManualGrid(data.session),true):await loadManualActivity(true);
+  if(createdSessionID===manualSelectedSessionID)
+    setText('manual-session-status',activityLoaded
+      ? 'Session #'+createdSessionID+' started. Receiver remains running.'
+      : 'Session #'+createdSessionID+' started, but its activity view could not be refreshed.');
+});
+$('manual-session-end').addEventListener('click',async()=>{
+  const sessionID=manualSelectedSessionID;
+  if(!sessionID||sessionID!==manualActiveSessionID||manualSelectedSessionStatus!=='active')return;
+  $('manual-session-end').disabled=true;
+  try {
+    await manualJSON('/api/activity-sessions/end',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({session_id:sessionID})});
+  } catch(error) {
+    setText('manual-session-status','Could not end session #'+sessionID+': '+error.message);
+    try {await refreshManualSessions();} catch(refreshError) {}
+    return;
+  }
+  try {await refreshManualSessions(sessionID);if(manualGridTimer){clearInterval(manualGridTimer);manualGridTimer=null;}if(manualCurrentSessionMode==='grid'){await pollManualGrid();setText("manual-grid-status","Session ended · "+manualGridMessages.size+" CAN IDs retained for inspection.");}else await loadManualActivity(true);}
+  catch(error){setText('manual-session-status','Session #'+sessionID+' ended, but its view could not be refreshed: '+error.message);}
+});
+$('manual-session-refresh').addEventListener('click',()=>manualCurrentSessionMode==='grid'?pollManualGrid():loadManualActivity(true));
+$('manual-noise-reset').addEventListener('click',async()=>{
+  if(!manualNoiseRecords.length){setText('manual-session-status','There are no background-noise exclusions to reset.');return;}
+  if(!window.confirm('Remove all '+manualNoiseRecords.length+' background-noise exclusions? Raw CAN frames, activity sessions and manual discoveries will remain untouched.'))return;
+  const button=$('manual-noise-reset');button.disabled=true;
+  try{
+    const result=await manualJSON('/api/activity-sessions/background-noise',{method:'DELETE',
+      headers:{'Content-Type':'application/json'},body:JSON.stringify({all:true})});
+    await refreshManualNoise();renderManualActivity();
+    setText('manual-session-status','Reset complete. Removed '+result.removed+' background-noise exclusions; historical data retained.');
+  }catch(error){setText('manual-session-status','Could not reset exclusions: '+error.message);}
+  finally{button.disabled=false;}
+});
+refresh();
+loadActivityPreferences().then(()=>refreshManualSessions()).then(()=>{if(manualSelectedSessionID){if(manualCurrentSessionMode==='grid'){const activeSession={start_frame_id:manualSelectedSessionStartFrameID,status:manualSelectedSessionStatus};startManualGrid(activeSession);}else loadManualActivity();}else{manualActivityPayload=null;renderManualActivity();setText('manual-session-status','No active session. Start one when ready; receiver remains running.');}})
+  .catch(error=>setText('manual-session-status','Could not load sessions: '+error.message));
+refreshManualNoise().catch(error=>setText('manual-noise-list','Could not load exclusions: '+error.message));
+refreshManualDiscoveries().catch(error=>setText('manual-discovery-count','Unavailable: '+error.message));
+setInterval(refresh,3000);
+setInterval(()=>{
+  if(manualSelectedSessionID>0&&manualSelectedSessionID===manualActiveSessionID&&manualSelectedSessionStatus==='active'&&manualCurrentSessionMode==='control')
+    loadManualActivity();
+},1500);
+</script>
+</body>
+</html>`

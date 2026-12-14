@@ -1,0 +1,26 @@
+# Compiled application binaries
+/can-intelligence
+/can-intelligence.*
+
+# Source backups and temporary candidates
+*.backup-*
+*.before-*
+*.candidate
+*.new
+
+# Temporary files
+*.tmp
+*.swp
+*~
+
+# SQLite databases and associated files
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+
+# CAN telemetry exports contain vehicle-specific data
+.can-export.*/
+transit-can-export-*/
+*.csv.gz
