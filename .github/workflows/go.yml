@@ -34,6 +34,9 @@ jobs:
           bash -n deploy/scripts/mileage-network-select
           bash -n deploy/scripts/mileage-mode-publish
           bash -n deploy/scripts/mileage-can-interface-setup
+          bash -n scripts/test-deployment-scripts.sh
+      - name: Test database backup and restore scripts
+        run: sudo bash scripts/test-deployment-scripts.sh
       - name: Run tests
         run: go test ./...
       - name: Run race detector
