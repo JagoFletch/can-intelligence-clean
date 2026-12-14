@@ -6,8 +6,9 @@ A Raspberry Pi-based tool for capturing, examining and documenting vehicle CAN b
 
 - **Overview** — application status and navigation.
 - **Signal Activity** — live CAN investigation using control and grid sessions. Hidden or excluded bytes and bits remain monitored; if they change from their established background values, they are reinstated and marked as newly active.
-- **Manual Discoveries** — record and validate message, field and signal observations.
-- **Diagnostics** — inspect application, network and CAN interface status.
+- **Discoveries** — record and validate message, field and signal observations.
+
+Application health and host diagnostics are also available through the status and health interfaces.
 
 ## Platform
 
