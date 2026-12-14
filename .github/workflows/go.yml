@@ -26,8 +26,14 @@ jobs:
           node --check /tmp/can-intelligence-ui.js
       - name: Check manual activity UI/API contract
         run: node scripts/check-ui-contract.js
-      - name: Check dataset export script syntax
-        run: bash -n scripts/export-dataset.sh
+      - name: Check shell script syntax
+        run: |
+          bash -n scripts/export-dataset.sh
+          bash -n deploy/scripts/backup-database.sh
+          bash -n deploy/scripts/restore-database.sh
+          bash -n deploy/scripts/mileage-network-select
+          bash -n deploy/scripts/mileage-mode-publish
+          bash -n deploy/scripts/mileage-can-interface-setup
       - name: Run tests
         run: go test ./...
       - name: Run race detector
