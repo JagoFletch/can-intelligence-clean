@@ -2,8 +2,8 @@
 set -euo pipefail
 umask 027
 
-DB="/var/lib/can-intelligence/can-intelligence.db"
-BACKUP_ROOT="/var/backups/can-intelligence"
+DB="${CAN_INTELLIGENCE_DB:-/var/lib/can-intelligence/can-intelligence.db}"
+BACKUP_ROOT="${CAN_INTELLIGENCE_BACKUP_ROOT:-/var/backups/can-intelligence}"
 TIMESTAMP="$(date -u +%Y%m%dT%H%M%SZ)"
 
 if [[ $EUID -ne 0 ]]; then
