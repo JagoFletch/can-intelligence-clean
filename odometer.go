@@ -9,7 +9,6 @@ import (
 	"strings"
 	"sync"
 	"syscall"
-	"time"
 	"unsafe"
 )
 
@@ -23,8 +22,7 @@ const (
 
 var errOdometerModeChanged = errors.New("network mode changed while acquiring odometer")
 
-// OdometerState is held in memory for one application boot. A new boot performs
-// one fresh IPC read; a successful reading is never polled again during that boot.
+// OdometerState tracks one user-triggered IPC read and its result for this boot.
 type OdometerState struct {
 	mu sync.RWMutex
 	ready bool
@@ -98,7 +96,7 @@ func openFordIPCSocket() (int, error) {
 		_ = syscall.Close(fd)
 		return -1, fmt.Errorf("bind ISO-TP socket to IPC 0x%03X/0x%03X: %w", fordIPCRequestID, fordIPCResponseID, errno)
 	}
-	// A missing response must not prevent shutdown or the retry loop.
+	// Short receive intervals make cancellation responsive while waiting for a reply.
 	if err := syscall.SetsockoptTimeval(fd, syscall.SOL_SOCKET, syscall.SO_RCVTIMEO, &syscall.Timeval{Usec: 100000}); err != nil {
 		_ = syscall.Close(fd)
 		return -1, fmt.Errorf("set ISO-TP response timeout: %w", err)

@@ -342,6 +342,7 @@ func (a *App) handleOdometer(w http.ResponseWriter,r *http.Request) {
 func (a *App) runOdometerAcquisition(parent context.Context) {
 	ctx,cancel:=context.WithTimeout(parent,4*time.Second);defer cancel()
 	canControlMutex.Lock();defer canControlMutex.Unlock()
+	if ctx.Err()!=nil { a.odometer.finish(ctx.Err()); return }
 	source,err:=selectedCaptureSource()
 	if err==nil&&(source.networkType!="physical"||source.interfaceName!="can0"){err=errOdometerModeChanged}
 	captureWasRunning:=false
