@@ -6,6 +6,8 @@ The live database is `/var/lib/can-intelligence/can-intelligence.db`. Do not cop
 
 The intended backup location is `/var/backups/can-intelligence`. A backup contains a database snapshot, metadata and a SHA-256 checksum manifest. Keep backups outside the Git repository and protect them as vehicle-derived data.
 
+**Validation status:** these scripts have been reconstructed for the clean repository. Before using them on the live Raspberry Pi, validate both backup and restore on disposable SQLite databases, including the service-active refusal and existing-database safety-backup paths. Do not treat their presence in Git as evidence that this repository copy has been tested on the Pi.
+
 ## Create a backup
 
 Run as root:
