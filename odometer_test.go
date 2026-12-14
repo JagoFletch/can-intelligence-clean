@@ -2,7 +2,8 @@ package main
 
 import (
 	"math"
-	"testing"\n\t"context"
+	"testing"
+	"context"
 )
 
 func TestParseFordIPCODOResponse(t *testing.T) {

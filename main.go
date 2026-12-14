@@ -1287,7 +1287,11 @@ $("manual-grid-label-toggle").addEventListener("click",()=>{manualGridCompact=!m
 $("manual-grid-hide-regular").addEventListener("click",()=>applyManualGridFilter("hide_regular"));
 $("manual-grid-clear").addEventListener("click",()=>applyManualGridFilter("clear_to_now"));
 $("manual-grid-restore").addEventListener("click",()=>applyManualGridFilter("restore"));
-let odometerRunning=false;\nasync function toggleOdometer(){const button=$('odometer');if(button.disabled)return;button.disabled=true;try{const action=odometerRunning?'stop':'start';await manualJSON('/api/odometer',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action})});setText('odometer',action==='start'?'ODO · Starting…':'ODO · Stopping…');}catch(error){setText('odometer','ODO · '+error.message);}finally{button.disabled=false;}}\n$('odometer').addEventListener('click',toggleOdometer);\n\nfunction setText(id, value) {
+let odometerRunning=false;
+async function toggleOdometer(){const button=$('odometer');if(button.disabled)return;button.disabled=true;try{const action=odometerRunning?'stop':'start';await manualJSON('/api/odometer',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action})});setText('odometer',action==='start'?'ODO · Starting…':'ODO · Stopping…');}catch(error){setText('odometer','ODO · '+error.message);}finally{button.disabled=false;}}
+$('odometer').addEventListener('click',toggleOdometer);
+
+function setText(id, value) {
   const element = $(id);
   if (element) element.textContent = value;
 }
