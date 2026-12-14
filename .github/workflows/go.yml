@@ -3,14 +3,11 @@ name: Go tests
 on:
   push:
     branches:
-      - feature/message-discovery
-      - feature/unified-capture-controller
-      - feature/live-signal-activity-monitor
-      - feature/signal-definitions
+      - main
   pull_request:
     branches:
-      - feature/message-discovery
-      - feature/unified-capture-controller
+      - main
+  workflow_dispatch:
 
 jobs:
   test:
