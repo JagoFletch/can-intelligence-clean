@@ -1,94 +1,82 @@
 # Assistant Working Notes
 
-Keep these notes concise and aligned with the current project design. Do not resurrect retired workflows from the historical implementation notes.
+Keep these notes concise and aligned with the current project. Do not resurrect retired automatic interpretation or training workflows unless the user explicitly requests them.
 
-## Current project direction
+## Repository and source of truth
 
-The application is a **manual CAN investigation tool**. Automatic interpretation and analysis have been retired.
+- The clean repository is `JagoFletch/can-intelligence-clean`, with `main` as its working branch.
+- The application source was imported from `JagoFletch/can-intelligence` at commit `98b57c65681498da6ba029bea6e476e55bbe899c` (the agreed `origin/main` snapshot).
+- The original repository and its branches must remain untouched until the clean repository has been fully verified and the user explicitly decides what to do with the original.
+- Do not access `JagoFletch/transit-can-data`; the user explicitly prohibited access.
+- The clean repository has not been deployed to the Raspberry Pi. The live application and database must remain untouched unless the user explicitly approves deployment.
 
-The only navigation sections are:
-1. Overview
-2. Signal Activity
-3. Discoveries
+## Current application direction
 
-Automatic CAN reception, interface preparation and raw-frame storage remain active. The receiver is independent of activity sessions and must not be started or stopped by the Signal Activity controls.
+CAN Intelligence is a manual CAN investigation tool. It records received CAN frames and provides tools to inspect activity, compare vehicle states and document user-validated discoveries. It must not invent signal meanings, functions, confidence scores or automatic discoveries.
 
-### Signal Activity modes
+The receiver is independent of activity sessions. It must not be started, stopped or reconfigured by Signal Activity session controls. CAN interface preparation and network selection are automatic after initial setup. The only routine user-facing start/stop control should be the Signal Activity monitor.
 
-Each session selects exactly one analysis mode before it starts. The selected default is stored in `app_preferences` and remembered for later sessions; the mode is also stored on the session record. The receiver remains independent and is never started, stopped or reconfigured by session controls.
+### Signal Activity
 
-**Control-related discovery (`control`)** retains the baseline workflow:
-1. Start a session and allow ordinary background traffic to settle.
-2. Press **Exclude baseline** to snapshot observed message/bit values and stability.
-3. Operate one vehicle control. New IDs and changes to previously stable bits are revealed; already fluctuating bits remain suppressed.
-4. End the session and manually name messages, bytes or bits as discoveries.
+The application supports separate `control` and `grid` investigation modes.
 
-**Live CAN activity grid (`grid`)** uses a separate session-local view:
-- One squircle per standard/extended CAN ID; orange indicates recent received activity. Grid order is fixed by first observation for the session and never changes because of later traffic. New IDs append at the end; hidden IDs are removed and the remaining grid closes gaps automatically. Polling uses an incremental saved-frame cursor, not a full-session rescan.
-- The grid can show CAN ID labels or a compact unlabelled layout. Compact preference is browser-local and independent of the remembered analysis mode.
-- **Hide regularly repeating IDs** requires at least 8 frames over at least 3 seconds and interval coefficient of variation no more than 0.15. There is no maximum mean interval. Before applying a filter, the server processes all saved frames through an exact high-water mark so activity received since the last browser poll is included. This is a conservative timing filter, not a semantic classification.
-- **Clear all seen so far** records a session-wide saved-frame boundary. Messages observed after that boundary can reappear. **Restore hidden IDs** reverses grid filters.
-- Selecting an ID opens a targeted detail query for up to 1,000 recent frames, with byte/bit measurements. Once the session ends, message/byte/bit names can be manually saved to Discoveries.
+- Control mode supports observing ordinary background traffic, taking a baseline and then operating a control to reveal changes.
+- Grid mode presents per-ID activity, supports reversible session-local display filters, and uses incremental saved-frame progress rather than rescanning the full session.
+- Session filters and display exclusions must never delete or stop recording raw CAN frames.
+- A message may contain multiple unrelated functions. Preserve message-level and field-level discoveries independently.
 
-All grid filters and baseline snapshots are session-local. They never delete or alter raw CAN frames or create persistent global exclusions. Sessions only define raw-frame ID boundaries; they do not start, stop or reconfigure the receiver.
+### Background-noise classification
 
-Background-noise exclusions are persistent and keyed by network, CAN ID, standard/extended format, start bit, bit length and byte order. Only the selected active field is excluded. Never mark an entire CAN frame or message as noise when only selected fields are active. Removal restores one selected exclusion; bulk reset is not supported.
+Background-noise classification is reversible and self-correcting. Hidden or excluded bytes and bits must continue to be monitored. If a hidden signal changes from its established background value, automatically reinstate it in the main view and mark it as newly active. Exclusion is a display/classification state, never a capture filter or permanent suppression.
+
+Do not mark an entire CAN message as noise when only selected bytes or bits are background noise. Preserve the ability to inspect, restore and manually validate individual fields.
 
 ### Manual discoveries
 
-Open a CAN message in Signal Activity to name and categorise the message. Individual changing bits and bytes can also be registered with their own name, category and notes.
-
-Discoveries are entered by the user. Software may report factual measurements (samples, values, transitions, counts and frame boundaries), but must not infer meanings, functions, categories, confidence scores or automatic discoveries.
-
-A message can contain multiple unrelated functions. Preserve message-level and field-level discoveries independently.
+Discoveries are entered and validated by the user. Software may report factual measurements such as samples, values, transitions, counts and frame boundaries, but must not infer meanings or create semantic discoveries automatically.
 
 ## Data and migration safety
 
-- Preserve all raw CAN frames and capture history.
-- Preserve historical analysis, training, interpretation and baseline tables/records. Do not drop or rewrite them as part of UI/source retirement.
-- Keep every historical schema migration required to upgrade existing databases. Current application schema version is 22; migration v13 was moved into its own migration file when the old candidate-based hidden-signal implementation was retired.
+- Current application schema version is 23.
+- Preserve all raw CAN frames, capture history and historical records.
+- Keep every migration file required to upgrade existing databases. Do not delete, squash or rewrite historical migrations.
 - Do not delete data merely because its former UI or analysis code has been retired.
-- Automatic factual CAN-message catalogue maintenance in `discovery.go` is not semantic interpretation and may remain. It is best-effort and runs in a separate transaction after raw-frame commits; catalogue errors must never roll back raw frames or stop the receiver.
 - SocketCAN error frames must retain `is_error=1` and must not be catalogued as ordinary CAN messages.
-- `scripts/export-dataset.sh` must use a consistent SQLite online-backup snapshot so it can run while the receiver is active. Include current manual activity/noise/discovery records and retained historical training, baseline and analysis records.
-- Do not upload raw CAN data or access `JagoFletch/transit-can-data`; the user explicitly prohibited access.
+- `scripts/export-dataset.sh` must use a consistent SQLite online-backup snapshot and include current manual activity/discovery records and retained historical records.
+- Never commit live SQLite databases, raw CAN telemetry, backups, Wi-Fi credentials, NetworkManager profiles, SSH keys or other secrets.
 
-## Repository and operating boundaries
+## Raspberry Pi environment
 
-- Work only in `JagoFletch/can-intelligence`.
-- Implementation branch: `feature/dual-signal-activity-modes`; pull request #21 is a draft against `feature/unified-capture-controller`.
-- Inspect committed/pushed GitHub source rather than asking the user to paste source code.
-- Do not start physical CAN capture or perform vehicle tests during code changes. Never transmit CAN.
-- Do not deploy to the Raspberry Pi without explicit user approval.
-- All code changes must be committed and pushed before asking the user to deploy.
-- Keep CI passing, including browser JavaScript syntax, Go tests and application build.
-
-## Raspberry Pi
-
-- Application directory: `/opt/can-intelligence`.
-- Service: `can-intelligence`; HTTP port 8090; health endpoint `/api/health`.
+- Hardware: Raspberry Pi 3, Debian 13 (Trixie), arm64.
+- Go: 1.24.4; CGO enabled; SQLite driver `github.com/mattn/go-sqlite3` v1.14.24.
+- Application: `/opt/can-intelligence`; HTTP port 8090; health endpoint `/api/health`.
 - Database: `/var/lib/can-intelligence/can-intelligence.db`.
-- Pi: Raspberry Pi 3, Debian 13/Trixie arm64, Go 1.24.4.
-- The Pi has **not** received the current manual-workflow redesign. Do not assume its checkout or schema is current.
-- Before deployment, verify branch, local commit, upstream commit and clean worktree. Back up both the live executable and SQLite database, verify checksums, deploy, restart and verify health/capture/session endpoints.
-- Preserve the existing automatic HOME/VAN network selection and receive-only HS-CAN setup.
+- Database backups: `/var/backups/can-intelligence`.
+- The application service currently runs as root to manage and inspect host CAN interfaces and system services.
 
-### SSH testing and CAN mode
+### HOME and VAN modes
 
-- When the user connects to the Raspberry Pi over SSH, they are at home. HOME mode is therefore expected during SSH-based tests, and `vcan0` will be present and shown. Treat `vcan0` in this context as normal expected behaviour, not as evidence of a fault or a failed CANable connection. SSH access to the Pi is used from home. During SSH-based development and testing, HOME mode and `vcan0` are expected. Do not treat virtual mode or the presence of `vcan0` as an unexpected configuration, a fault, or evidence that the CANable is disconnected. Physical `can0` and VAN mode are expected when testing at the Transit with the network selector in VAN mode.
-- Do not tell the user to switch to VAN mode, connect the physical CANable, or investigate the absence of the physical CAN interface during an ordinary SSH/home test.
-- Only diagnose physical Transit CAN / VAN-mode operation when the user explicitly says they are carrying out an away-from-home vehicle test or otherwise confirms VAN mode.
+GPIO26 selects the network mode: pull-up value `1` is HOME; `0` is VAN. An unreadable or unexpected GPIO value defaults to HOME.
 
-## SSH session safety
+- HOME mode is expected during home SSH development. NetworkManager manages `wlan0`; `vcan0` is prepared for virtual testing. The presence of `vcan0` is normal and is not evidence of a fault or disconnected CANable.
+- VAN mode is used at the Transit. The Pi provides the MileagePi hotspot at `192.168.50.1/24` and uses the physical CAN interface. The known working HS-CAN bitrate is 125000 bit/s.
+- Do not tell the user to switch to VAN mode, connect the physical CANable or investigate missing `can0` during ordinary home SSH work.
+- Only diagnose physical Transit CAN/VAN operation when the user explicitly confirms they are at the vehicle and VAN mode is intended.
 
-- Never include `exit`, `logout`, `exec`, or another shell-terminating command in a block intended for the user's interactive SSH session.
-- Avoid `set -e` and `set -euo pipefail` in interactive SSH paste-blocks. Use explicit conditional checks and STOP messages without closing the shell.
-- Do not imply an SSH connection will remain open after a reboot, power-off or network restart.
-- Use one-shot, clearly labelled command blocks and inspect before changing anything.
+The CAN receiver must remain passive and receive-only. Never transmit CAN frames or use `cansend` on the vehicle network.
 
-## User's command preferences
+## Deployment and recovery safety
 
-- Use British English.
-- Use one action per section, with clear labels and concise explanations.
-- Prefer inspect-before-change, backups, explicit verification and conservative commands.
+- Do not deploy, restart services, change live network configuration or modify the live database without explicit user approval.
+- Before an approved deployment, verify repository state and target revision; back up the live executable and SQLite database; verify checksums; deploy; then verify service health and capture/session endpoints.
+- A software rollback does not automatically imply a database rollback. Check schema compatibility before reverting an executable.
+- The database backup/restore scripts in this clean repository must be validated on disposable databases before being used against the live Pi. Do not assume that committing a script means it has been tested on the target.
+- Preserve existing automatic HOME/VAN selection and receive-only HS-CAN setup.
+
+## User workflow preferences
+
+- Prefer GitHub connector operations for repository changes rather than asking the user to paste long terminal commands.
+- Use inspect-before-change, backups, explicit verification and conservative steps.
+- Avoid heredocs and long multi-line shell paste blocks; the user's terminal has previously entered continuation prompts.
+- Give one action per section with concise labels. Use British English.
 - Never ask the user to test while driving.
