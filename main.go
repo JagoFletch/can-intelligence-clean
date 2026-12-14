@@ -1322,6 +1322,7 @@ async function refresh() {
     const odometerButton=$('odometer');
     if(odometerButton){
       odometerButton.textContent=s.odometer_ready?'ODO · '+new Intl.NumberFormat('en-GB',{maximumFractionDigits:0}).format(s.odometer_miles)+' mi':'ODO · '+(s.odometer_status||'Waiting for VAN')+(s.odometer_running?' · tap to stop':'');
+      odometerButton.disabled=!!s.odometer_ready&&!s.odometer_running;
       odometerButton.setAttribute('aria-label',s.odometer_running?'Stop odometer read':s.odometer_ready?'Odometer reading acquired':'Start odometer read');
     }
     setText('clock',new Date(s.server_time).toLocaleTimeString());
